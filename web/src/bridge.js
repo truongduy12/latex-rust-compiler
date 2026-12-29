@@ -3,6 +3,12 @@
 class HttpSseBridge {
   constructor() {
     this.eventSource = null;
+    this.canOpenProject = false;
+  }
+
+  // Folder switching is only available in the desktop app.
+  async pickAndOpenProject() {
+    return null;
   }
 
   async getProject() {
@@ -80,6 +86,17 @@ class TauriIpcBridge extends HttpSseBridge {
   constructor() {
     super();
     this.pdfBlobUrl = null;
+    this.canOpenProject = true;
+  }
+
+  // Returns the new project JSON, or null if the user cancelled the dialog.
+  async pickAndOpenProject() {
+    const invoke = window.__TAURI__?.core?.invoke;
+    if (!invoke) return null;
+    const folder = await invoke("pick_folder");
+    if (!folder) return null;
+    const raw = await invoke("open_project", { path: folder });
+    return typeof raw === "string" ? JSON.parse(raw) : raw;
   }
 
   async invokeJson(cmd, args) {

@@ -498,23 +498,20 @@ impl CompileBackend for SystemTexBackend {
 
     #[allow(clippy::too_many_lines)]
     fn compile(&self, req: &CompileRequest) -> Result<CompileOutput, BackendError> {
-        let cache_dir = req.project_root.join(".lrc-cache");
+        let project_root =
+            fs::canonicalize(&req.project_root).unwrap_or_else(|_| req.project_root.clone());
+        let cache_dir = project_root.join(".lrc-cache");
         let stage_dir = cache_dir.join("stage");
         let out_dir = cache_dir.join("system-out");
         let _ = fs::create_dir_all(&out_dir);
 
-        let input_path = stage_virtual_workspace(
-            &stage_dir,
-            &req.primary_input,
-            &req.virtual_files,
-            req.seed_aux.as_deref(),
-        )
-        .map_err(|err| BackendError {
-            message: format!("failed to stage virtual workspace: {err}"),
-            raw_log: String::new(),
-        })?;
+        let input_path =
+            stage_system_workspace(&project_root, &stage_dir, req).map_err(|err| BackendError {
+                message: format!("failed to stage virtual workspace: {err}"),
+                raw_log: String::new(),
+            })?;
 
-        let texinputs = build_texinputs(&stage_dir, &req.project_root);
+        let texinputs = build_texinputs(&stage_dir, &project_root);
         let mut raw_log = String::new();
         let mut passes_run: u8 = 0;
 
@@ -526,8 +523,9 @@ impl CompileBackend for SystemTexBackend {
                 let args =
                     build_tectonic_args(&input_path, &out_dir, req.offline, bundle_path.as_deref());
                 let mut cmd = Command::new(&self.executable);
-                cmd.current_dir(&req.project_root)
+                cmd.current_dir(&project_root)
                     .env("TEXINPUTS", &texinputs)
+                    .env("BIBINPUTS", &texinputs)
                     .args(&args);
                 let output = cmd.output().map_err(|err| BackendError {
                     message: format!("failed to run `{}`: {err}", self.executable.display()),
@@ -541,10 +539,17 @@ impl CompileBackend for SystemTexBackend {
                 );
                 passes_run = 1;
                 if !output.status.success() {
-                    return Err(BackendError {
-                        message: format!("{} exited with status {}", self.name(), output.status),
-                        raw_log,
-                    });
+                    let detail = first_error_summary(&raw_log);
+                    let message = if detail.is_empty() {
+                        format!("{} exited with status {}", self.name(), output.status)
+                    } else {
+                        format!(
+                            "{} exited with status {}: {detail}",
+                            self.name(),
+                            output.status
+                        )
+                    };
+                    return Err(BackendError { message, raw_log });
                 }
             }
             SystemTexKind::XeLaTeX => {
@@ -555,8 +560,9 @@ impl CompileBackend for SystemTexBackend {
 
                 for _ in 0..max_passes {
                     let mut cmd = Command::new(&self.executable);
-                    cmd.current_dir(&req.project_root)
+                    cmd.current_dir(&project_root)
                         .env("TEXINPUTS", &texinputs)
+                        .env("BIBINPUTS", &texinputs)
                         .args(&args);
                     let output = cmd.output().map_err(|err| BackendError {
                         message: format!("failed to run `{}`: {err}", self.executable.display()),
@@ -570,14 +576,17 @@ impl CompileBackend for SystemTexBackend {
                     );
                     passes_run = passes_run.saturating_add(1);
                     if !output.status.success() {
-                        return Err(BackendError {
-                            message: format!(
-                                "{} exited with status {}",
+                        let detail = first_error_summary(&raw_log);
+                        let message = if detail.is_empty() {
+                            format!("{} exited with status {}", self.name(), output.status)
+                        } else {
+                            format!(
+                                "{} exited with status {}: {detail}",
                                 self.name(),
                                 output.status
-                            ),
-                            raw_log,
-                        });
+                            )
+                        };
+                        return Err(BackendError { message, raw_log });
                     }
 
                     let bcf_path = out_dir.join("lrc_driver.bcf");
@@ -693,6 +702,7 @@ impl BuildOrchestrator {
         offline: bool,
     ) -> std::io::Result<Self> {
         let root_dir = root_dir.into();
+        let root_dir = fs::canonicalize(&root_dir).unwrap_or(root_dir);
         let cache = ArtifactCache::open(&root_dir)?;
         Ok(Self {
             root_dir,
@@ -1060,7 +1070,11 @@ impl BuildOrchestrator {
                 if let Some(cached_pdf) = self.cache.get_tikz_pdf(&job.hash) {
                     stats.tikz_hits = stats.tikz_hits.saturating_add(1);
                     stats.saved_ms_estimate = stats.saved_ms_estimate.saturating_add(850);
-                    replacements.push((job.span, cached_pdf));
+                    let rel_pdf = cached_pdf
+                        .strip_prefix(&self.root_dir)
+                        .unwrap_or(&cached_pdf)
+                        .to_path_buf();
+                    replacements.push((job.span, rel_pdf));
                 } else {
                     stats.tikz_misses = stats.tikz_misses.saturating_add(1);
                     match self.backend.compile_tikz(
@@ -1070,7 +1084,11 @@ impl BuildOrchestrator {
                     ) {
                         Ok(pdf_bytes) => {
                             if let Ok(path) = self.cache.put_tikz_pdf(&job.hash, &pdf_bytes) {
-                                replacements.push((job.span, path));
+                                let rel_pdf = path
+                                    .strip_prefix(&self.root_dir)
+                                    .unwrap_or(&path)
+                                    .to_path_buf();
+                                replacements.push((job.span, rel_pdf));
                             }
                         }
                         Err(err) => {
@@ -1278,17 +1296,177 @@ fn extract_brace_command(line: &str, prefix: &str) -> Option<String> {
     let rest = rest.strip_prefix('*').unwrap_or(rest).trim_start();
     let inner = rest.strip_prefix('{')?;
     let end = inner.rfind('}')?;
-    Some(inner[..end].trim().to_string())
+    Some(strip_simple_latex(inner[..end].trim()))
+}
+
+fn parse_balanced_group(s: &str, open: char, close: char) -> Option<(&str, &str)> {
+    let mut chars = s.char_indices();
+    let (_, first) = chars.next()?;
+    if first != open {
+        return None;
+    }
+    let start = first.len_utf8();
+    let mut depth = 1usize;
+    let mut escaped = false;
+    for (idx, ch) in chars {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some((&s[start..idx], &s[idx + ch.len_utf8()..]));
+            }
+        }
+    }
+    None
+}
+
+fn render_inline_command<'a>(cmd: &str, rest: &'a str, out: &mut String) -> &'a str {
+    let rest_no_star = rest.strip_prefix('*').unwrap_or(rest);
+    if matches!(
+        cmd,
+        "cite" | "citep" | "citet" | "autocite" | "parencite" | "textcite"
+    ) {
+        let mut cursor = rest_no_star.trim_start();
+        let mut opt_note: Option<&str> = None;
+        if let Some((opt, after)) = parse_balanced_group(cursor, '[', ']') {
+            let trimmed = opt.trim();
+            if !trimmed.is_empty() {
+                opt_note = Some(trimmed);
+            }
+            cursor = after.trim_start();
+        }
+        if let Some((keys, after)) = parse_balanced_group(cursor, '{', '}') {
+            let formatted: Vec<&str> = keys
+                .split(',')
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .collect();
+            out.push('[');
+            out.push_str(&formatted.join(", "));
+            if let Some(note) = opt_note {
+                out.push_str(", ");
+                out.push_str(&strip_simple_latex(note));
+            }
+            out.push(']');
+            return after;
+        }
+        return rest;
+    }
+
+    if cmd == "eqref"
+        && let Some((label, after)) = parse_balanced_group(rest_no_star.trim_start(), '{', '}')
+    {
+        out.push('(');
+        out.push_str(label.trim());
+        out.push(')');
+        return after;
+    }
+
+    if matches!(cmd, "ref" | "pageref" | "autoref" | "cref" | "Cref")
+        && let Some((label, after)) = parse_balanced_group(rest_no_star.trim_start(), '{', '}')
+    {
+        out.push('[');
+        out.push_str(label.trim());
+        out.push(']');
+        return after;
+    }
+
+    if matches!(
+        cmd,
+        "texttt"
+            | "textit"
+            | "textbf"
+            | "emph"
+            | "textsc"
+            | "underline"
+            | "text"
+            | "textrm"
+            | "textsf"
+            | "mathrm"
+    ) && let Some((inner, after)) = parse_balanced_group(rest.trim_start(), '{', '}')
+    {
+        out.push_str(&strip_simple_latex(inner));
+        return after;
+    }
+
+    match cmd {
+        "textbackslash" => {
+            out.push('\\');
+            rest.strip_prefix(' ').unwrap_or(rest)
+        }
+        "LaTeX" => {
+            out.push_str("LaTeX");
+            rest
+        }
+        "TeX" => {
+            out.push_str("TeX");
+            rest
+        }
+        _ => rest,
+    }
 }
 
 fn strip_simple_latex(input: &str) -> String {
-    input
-        .replace("\\texttt{", "")
-        .replace("\\textit{", "")
-        .replace("\\textbf{", "")
-        .replace("\\textbackslash ", "\\")
-        .replace('~', " ")
-        .replace(['}', '{'], "")
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+
+    while let Some(ch) = rest.chars().next() {
+        if ch == '\\' {
+            let after_slash = &rest[1..];
+            let Some(next) = after_slash.chars().next() else {
+                break;
+            };
+            match next {
+                '%' | '&' | '_' | '#' | '$' | '{' | '}' => {
+                    out.push(next);
+                    rest = &after_slash[next.len_utf8()..];
+                }
+                ',' => {
+                    out.push(' ');
+                    rest = &after_slash[1..];
+                }
+                c if c.is_ascii_alphabetic() => {
+                    let cmd_len = after_slash
+                        .find(|x: char| !x.is_ascii_alphabetic())
+                        .unwrap_or(after_slash.len());
+                    let cmd = &after_slash[..cmd_len];
+                    let after_cmd = &after_slash[cmd_len..];
+                    rest = render_inline_command(cmd, after_cmd, &mut out);
+                }
+                _ => {
+                    rest = &after_slash[next.len_utf8()..];
+                }
+            }
+            continue;
+        }
+
+        if rest.starts_with("---") {
+            out.push('—');
+            rest = &rest[3..];
+        } else if rest.starts_with("--") {
+            out.push('–');
+            rest = &rest[2..];
+        } else if ch == '~' {
+            out.push(' ');
+            rest = &rest[1..];
+        } else if matches!(ch, '{' | '}') {
+            rest = &rest[1..];
+        } else {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+
+    out
 }
 
 fn estimate_paragraph_height(text: &str) -> f64 {
@@ -1389,6 +1567,7 @@ fn find_in_path(binary: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(test)]
 fn stage_virtual_workspace(
     stage_dir: &Path,
     primary_input: &str,
@@ -1414,6 +1593,65 @@ fn stage_virtual_workspace(
     Ok(driver_path)
 }
 
+fn copy_dir_filtered(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == ".lrc-cache" || name == ".git" || name == "target" {
+            continue;
+        }
+        let file_type = entry.file_type()?;
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        if file_type.is_dir() {
+            copy_dir_filtered(&src_path, &dst_path)?;
+        } else if file_type.is_file() {
+            fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn stage_system_workspace(
+    project_root: &Path,
+    stage_dir: &Path,
+    req: &CompileRequest,
+) -> std::io::Result<PathBuf> {
+    if stage_dir.exists() {
+        let _ = fs::remove_dir_all(stage_dir);
+    }
+    fs::create_dir_all(stage_dir)?;
+    copy_dir_filtered(project_root, stage_dir)?;
+
+    let tikz_src = project_root.join(".lrc-cache").join("tikz");
+    if tikz_src.is_dir() {
+        copy_dir_filtered(&tikz_src, &stage_dir.join(".lrc-cache").join("tikz"))?;
+    }
+
+    for (rel, content) in &req.source_files {
+        let dest = stage_dir.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(dest, content)?;
+    }
+    for (rel, content) in &req.virtual_files {
+        let dest = stage_dir.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(dest, content)?;
+    }
+
+    let driver_path = stage_dir.join("lrc_driver.tex");
+    fs::write(&driver_path, &req.primary_input)?;
+    if let Some(aux) = req.seed_aux.as_deref() {
+        fs::write(stage_dir.join("lrc_driver.aux"), aux)?;
+    }
+    Ok(driver_path)
+}
+
 fn build_texinputs(stage_dir: &Path, project_root: &Path) -> String {
     let sep = if cfg!(windows) { ';' } else { ':' };
     let existing = std::env::var("TEXINPUTS").unwrap_or_default();
@@ -1422,6 +1660,22 @@ fn build_texinputs(stage_dir: &Path, project_root: &Path) -> String {
         stage_dir.display(),
         project_root.display()
     )
+}
+
+fn first_error_summary(raw_log: &str) -> String {
+    if let Some(line) = raw_log.lines().find(|l| {
+        let t = l.trim();
+        t.starts_with("error:") || t.starts_with("! ")
+    }) {
+        return line.trim().to_string();
+    }
+    raw_log
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn build_tectonic_args(
@@ -1845,5 +2099,32 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn strip_simple_latex_renders_citations_refs_formatting_and_dashes() {
+        assert_eq!(
+            strip_simple_latex(r"\cite{knuth1984tex,lamport1994latex}"),
+            "[knuth1984tex, lamport1994latex]"
+        );
+        assert_eq!(strip_simple_latex(r"\cite{tectonic2024}"), "[tectonic2024]");
+        assert_eq!(
+            strip_simple_latex(r"\cite[p.~12]{knuth1984tex}"),
+            "[knuth1984tex, p. 12]"
+        );
+        assert_eq!(
+            strip_simple_latex(r"Chương~\ref{chap:exp}"),
+            "Chương [chap:exp]"
+        );
+        assert_eq!(
+            strip_simple_latex(r"công thức~\eqref{eq:demerits}"),
+            "công thức (eq:demerits)"
+        );
+        assert_eq!(
+            strip_simple_latex(r"\texttt{\textbackslash input}"),
+            r"\input"
+        );
+        assert_eq!(strip_simple_latex("Knuth--Plass"), "Knuth–Plass");
+        assert_eq!(strip_simple_latex("a---b"), "a—b");
     }
 }

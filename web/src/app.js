@@ -66,6 +66,27 @@ const preview = new PaperPreview(el("preview-scroll"), el("preview-mount"), {
 async function init() {
   wireChrome();
   const project = await bridge.getProject();
+  await applyProject(project);
+
+  bridge.subscribeEvents((event) => {
+    if (event.type === "build-completed" && event.telemetry) {
+      updateTelemetry(event.telemetry);
+    }
+  });
+}
+
+async function openProjectDialog() {
+  const project = await bridge.pickAndOpenProject();
+  if (!project) return;
+  state.activeFile = null;
+  state.overrides = {};
+  state.diagnostics = [];
+  state.rawLog = "";
+  state.userPinnedView = false;
+  await applyProject(project);
+}
+
+async function applyProject(project) {
   state.project = project;
   el("project-name").textContent = project.name || "project";
   el("tel-offline").textContent = project.offline ? "Offline" : "Online";
@@ -78,12 +99,6 @@ async function init() {
     await openFile(project.root_file);
   }
   await runBuild("full");
-
-  bridge.subscribeEvents((event) => {
-    if (event.type === "build-completed" && event.telemetry) {
-      updateTelemetry(event.telemetry);
-    }
-  });
 }
 
 async function openFile(path) {
@@ -297,6 +312,16 @@ function wireChrome() {
 
   el("btn-build").addEventListener("click", () => runBuild());
 
+  if (bridge.canOpenProject) {
+    el("btn-open").classList.remove("hidden");
+    el("btn-open").addEventListener("click", () => {
+      openProjectDialog().catch((err) => {
+        el("raw-log-content").textContent = String(err);
+        el("log-modal").classList.remove("hidden");
+      });
+    });
+  }
+
   el("btn-theme").addEventListener("click", () => {
     const html = document.documentElement;
     const next = html.dataset.theme === "dark" ? "light" : "dark";
@@ -364,6 +389,9 @@ function wireChrome() {
     if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && ev.key.toLowerCase() === "f") {
       ev.preventDefault();
       toggleFocus();
+    } else if (bridge.canOpenProject && (ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "o") {
+      ev.preventDefault();
+      el("btn-open").click();
     } else if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "b") {
       ev.preventDefault();
       el("left-rail").classList.toggle("collapsed");
