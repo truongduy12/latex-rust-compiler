@@ -7,11 +7,7 @@ on:
 
 jobs:
   core-ci:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -31,27 +27,3 @@ jobs:
         run: node --check web/src/*.js
       - name: Check offline bundle script syntax
         run: bash -n scripts/build-offline-bundle.sh
-
-  macos-desktop-check:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: macos-desktop
-      - name: Install Tectonic native dependencies
-        run: brew install pkg-config freetype graphite2 harfbuzz icu4c libpng openssl
-      - name: Check and test tex-backend-tectonic
-        env:
-          PKG_CONFIG_PATH: /opt/homebrew/opt/icu4c/lib/pkgconfig:/opt/homebrew/opt/openssl@3/lib/pkgconfig:/usr/local/opt/icu4c/lib/pkgconfig:/usr/local/opt/openssl@3/lib/pkgconfig
-        run: |
-          cargo clippy --manifest-path crates/tex-backend-tectonic/Cargo.toml --all-targets --all-features -- -D warnings
-          cargo test --manifest-path crates/tex-backend-tectonic/Cargo.toml --all-features
-      - name: Clippy tex-tauri (with bundled-tectonic)
-        env:
-          PKG_CONFIG_PATH: /opt/homebrew/opt/icu4c/lib/pkgconfig:/opt/homebrew/opt/openssl@3/lib/pkgconfig:/usr/local/opt/icu4c/lib/pkgconfig:/usr/local/opt/openssl@3/lib/pkgconfig
-        run: |
-          cargo clippy --manifest-path crates/tex-tauri/Cargo.toml --all-targets --features bundled-tectonic -- -D warnings

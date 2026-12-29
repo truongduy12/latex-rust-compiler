@@ -87,10 +87,9 @@ impl RpcService {
         let graph = ProjectGraph::scan(&self.project_root, &BTreeMap::new())
             .map_err(|e| (500, e.to_string()))?;
 
-        let (backend, offline) = self.orchestrator.lock().map_or_else(
-            |_| ("unknown", true),
-            |orch| (orch.backend_name(), orch.is_offline()),
-        );
+        let (backend, offline) = self.orchestrator.lock().map_or(("unknown", true), |orch| {
+            (orch.backend_name(), orch.is_offline())
+        });
 
         let name = self
             .project_root

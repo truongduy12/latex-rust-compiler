@@ -97,6 +97,10 @@ Sản phẩm `.app` và `.dmg` sẽ nằm trong `crates/tex-tauri/target/release
 
 ## 6. GitHub Actions CI
 
-Workflow `.github/workflows/ci.yml` tự động chạy:
-- `core-ci` trên `ubuntu-latest` và `macos-latest`: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `node --check web/src/*.js`, `bash -n scripts/build-offline-bundle.sh`.
-- `macos-desktop-check` trên `macos-latest`: cài Homebrew deps (`icu4c`, `harfbuzz`, `openssl`, ...), kiểm tra `clippy` + `test` cho `tex-backend-tectonic --all-features`, và `clippy` cho `tex-tauri --features bundled-tectonic`.
+Workflow `.github/workflows/ci.yml` chạy `core-ci` trên `ubuntu-latest`:
+- `cargo fmt --check` (workspace + `tex-backend-tectonic` + `tex-tauri`)
+- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo test --workspace`
+- `node --check web/src/*.js` và `bash -n scripts/build-offline-bundle.sh`
+
+Các bước build/test macOS (`tex-backend-tectonic` và `tex-tauri`) chạy trực tiếp trên máy Mac theo Mục 4–5 ở trên (không dùng runner `macos-latest`).
