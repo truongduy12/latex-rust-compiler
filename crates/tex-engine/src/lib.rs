@@ -14,13 +14,13 @@ use std::time::Instant;
 
 use pdf::{PdfLine, PdfPageSpec, build_pdf_document, extract_page_count, stitch_chapter_pages};
 use tex_ast::{IncludeKind, parse_latex};
-use tex_cache::{ArtifactCache, CacheStats};
+use tex_cache::{ArtifactCache, CacheStats, ContentHash};
 use tex_diagnostics::{
     Diagnostic, Severity, from_missing_citations, from_syntax_issues, parse_tex_log,
 };
 use tex_graph::{BuildPlan, ChapterUnit, ProjectGraph, ProjectSnapshot};
 use tex_slicer::{extract_tikz_jobs, substitute_cached_tikz, synthesize_chapter_document};
-use tex_synctex::{PdfRect, SourceLocation, SyncTexIndex};
+use tex_synctex::{PdfRect, SourceLocation, SyncTexIndex, decompress_maybe_gzip};
 
 /// Capabilities advertised by a [`CompileBackend`].
 #[allow(clippy::struct_excessive_bools)]
@@ -124,6 +124,18 @@ pub trait CompileBackend: Send + Sync {
         project_root: &Path,
         offline: bool,
     ) -> Result<Vec<u8>, BackendError>;
+
+    /// Replaces 0-indexed page range `replace_range` in `master_pdf` with all pages
+    /// from `slice_pdf`. Binary TeX backends (e.g. `tex-backend-tectonic` with `lopdf`)
+    /// override this to enable fast chapter-sliced PDF stitching.
+    fn stitch_pdf(
+        &self,
+        _master_pdf: &[u8],
+        _replace_range: Range<usize>,
+        _slice_pdf: &[u8],
+    ) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// Requested build mode from CLI or UI.
@@ -484,50 +496,131 @@ impl CompileBackend for SystemTexBackend {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn compile(&self, req: &CompileRequest) -> Result<CompileOutput, BackendError> {
-        let out_dir = req.project_root.join(".lrc-cache").join("system-out");
+        let cache_dir = req.project_root.join(".lrc-cache");
+        let stage_dir = cache_dir.join("stage");
+        let out_dir = cache_dir.join("system-out");
         let _ = fs::create_dir_all(&out_dir);
-        let input_path = out_dir.join("lrc_driver.tex");
-        fs::write(&input_path, &req.primary_input).map_err(|err| BackendError {
-            message: format!("failed to write temporary driver file: {err}"),
+
+        let input_path = stage_virtual_workspace(
+            &stage_dir,
+            &req.primary_input,
+            &req.virtual_files,
+            req.seed_aux.as_deref(),
+        )
+        .map_err(|err| BackendError {
+            message: format!("failed to stage virtual workspace: {err}"),
             raw_log: String::new(),
         })?;
 
-        let mut cmd = Command::new(&self.executable);
-        cmd.current_dir(&req.project_root);
+        let texinputs = build_texinputs(&stage_dir, &req.project_root);
+        let mut raw_log = String::new();
+        let mut passes_run: u8 = 0;
+
         match self.kind {
             SystemTexKind::Tectonic => {
-                cmd.arg("-X")
-                    .arg("compile")
-                    .arg("--synctex")
-                    .arg("--outdir")
-                    .arg(&out_dir);
-                if req.offline {
-                    cmd.arg("--only-cached");
+                let bundle_path = std::env::var_os("LRC_BUNDLE_PATH")
+                    .map(PathBuf::from)
+                    .filter(|p| p.exists());
+                let args =
+                    build_tectonic_args(&input_path, &out_dir, req.offline, bundle_path.as_deref());
+                let mut cmd = Command::new(&self.executable);
+                cmd.current_dir(&req.project_root)
+                    .env("TEXINPUTS", &texinputs)
+                    .args(&args);
+                let output = cmd.output().map_err(|err| BackendError {
+                    message: format!("failed to run `{}`: {err}", self.executable.display()),
+                    raw_log: String::new(),
+                })?;
+                let _ = writeln!(
+                    raw_log,
+                    "{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                passes_run = 1;
+                if !output.status.success() {
+                    return Err(BackendError {
+                        message: format!("{} exited with status {}", self.name(), output.status),
+                        raw_log,
+                    });
                 }
-                cmd.arg(&input_path);
             }
             SystemTexKind::XeLaTeX => {
-                cmd.arg("-interaction=nonstopmode")
-                    .arg("-synctex=1")
-                    .arg(format!("-output-directory={}", out_dir.display()))
-                    .arg(&input_path);
+                let args = build_xelatex_args(&input_path, &out_dir);
+                let max_passes = req.max_passes.max(1);
+                let mut prev_aux_hash = req.seed_aux.as_deref().map(ContentHash::of_bytes);
+                let mut bib_ran = false;
+
+                for _ in 0..max_passes {
+                    let mut cmd = Command::new(&self.executable);
+                    cmd.current_dir(&req.project_root)
+                        .env("TEXINPUTS", &texinputs)
+                        .args(&args);
+                    let output = cmd.output().map_err(|err| BackendError {
+                        message: format!("failed to run `{}`: {err}", self.executable.display()),
+                        raw_log: String::new(),
+                    })?;
+                    let _ = writeln!(
+                        raw_log,
+                        "{}\n{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    passes_run = passes_run.saturating_add(1);
+                    if !output.status.success() {
+                        return Err(BackendError {
+                            message: format!(
+                                "{} exited with status {}",
+                                self.name(),
+                                output.status
+                            ),
+                            raw_log,
+                        });
+                    }
+
+                    let bcf_path = out_dir.join("lrc_driver.bcf");
+                    let aux_path = out_dir.join("lrc_driver.aux");
+                    let bbl_path = out_dir.join("lrc_driver.bbl");
+                    if !bib_ran && !bbl_path.is_file() {
+                        let aux_text = fs::read_to_string(&aux_path).unwrap_or_default();
+                        if bcf_path.is_file() {
+                            run_bib_tool(
+                                "LRC_BIBER_PATH",
+                                "biber",
+                                &out_dir,
+                                "lrc_driver",
+                                &mut raw_log,
+                            );
+                            bib_ran = true;
+                            continue;
+                        } else if aux_text.contains("\\citation{") {
+                            run_bib_tool(
+                                "LRC_BIBTEX_PATH",
+                                "bibtex",
+                                &out_dir,
+                                "lrc_driver",
+                                &mut raw_log,
+                            );
+                            bib_ran = true;
+                            continue;
+                        }
+                    }
+
+                    let next_hash = fs::read(&aux_path).ok().map(|b| ContentHash::of_bytes(&b));
+                    if next_hash == prev_aux_hash {
+                        break;
+                    }
+                    prev_aux_hash = next_hash;
+                }
             }
         }
 
-        let output = cmd.output().map_err(|err| BackendError {
-            message: format!("failed to run `{}`: {err}", self.executable.display()),
-            raw_log: String::new(),
-        })?;
-        let raw_log = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
         let pdf_path = out_dir.join("lrc_driver.pdf");
-        if !output.status.success() || !pdf_path.is_file() {
+        if !pdf_path.is_file() {
             return Err(BackendError {
-                message: format!("{} exited with status {}", self.name(), output.status),
+                message: format!("{} did not produce PDF output", self.name()),
                 raw_log,
             });
         }
@@ -536,14 +629,16 @@ impl CompileBackend for SystemTexBackend {
             raw_log: raw_log.clone(),
         })?;
         let aux_bytes = fs::read(out_dir.join("lrc_driver.aux")).ok();
+        let bbl_bytes = fs::read(out_dir.join("lrc_driver.bbl")).ok();
+        let synctex_text = read_synctex_from_dir(&out_dir, "lrc_driver");
 
         Ok(CompileOutput {
             pdf_bytes,
-            synctex_text: None,
+            synctex_text,
             aux_bytes,
-            bbl_bytes: None,
+            bbl_bytes,
             raw_log,
-            passes_run: 1,
+            passes_run,
             page_specs: Vec::new(),
             preview_pages: Vec::new(),
         })
@@ -847,12 +942,61 @@ impl BuildOrchestrator {
             self.master_preview = merged_preview;
             self.master_pdf = stitched_pdf;
             self.master_pages.len()
+        } else if let Some(unit) = chapter_target.as_ref()
+            && output.page_specs.is_empty()
+            && let Some(old_range) = self.chapter_page_ranges.get(&unit.id).cloned()
+            && let Some(stitched_pdf) =
+                self.backend
+                    .stitch_pdf(&self.master_pdf, old_range.clone(), &output.pdf_bytes)
+        {
+            cache_stats.chapter_misses = cache_stats.chapter_misses.saturating_add(1);
+            let other_chapters = u32::try_from(graph.chapters.len().saturating_sub(1)).unwrap_or(0);
+            cache_stats.chapter_hits = cache_stats.chapter_hits.saturating_add(other_chapters);
+            cache_stats.saved_ms_estimate = cache_stats
+                .saved_ms_estimate
+                .saturating_add(u64::from(other_chapters) * 240);
+
+            let new_len = extract_page_count(&output.pdf_bytes)
+                .or_else(|| usize::try_from(synctex_slice.max_page()).ok())
+                .unwrap_or(1)
+                .max(1);
+            let old_len = old_range.end.saturating_sub(old_range.start);
+            let delta =
+                isize::try_from(new_len).unwrap_or(0) - isize::try_from(old_len).unwrap_or(0);
+            let start = old_range.start;
+            let end = old_range.end;
+
+            for (cid, range) in &mut self.chapter_page_ranges {
+                if cid == &unit.id {
+                    *range = start..(start + new_len);
+                } else if range.start >= end {
+                    let ns = shift_index(range.start, delta);
+                    let ne = shift_index(range.end, delta);
+                    *range = ns..ne;
+                }
+            }
+
+            let start_page_1 = u32::try_from(start + 1).unwrap_or(1);
+            let old_pages_u32 = u32::try_from(old_len).unwrap_or(0);
+            let new_pages_u32 = u32::try_from(new_len).unwrap_or(1);
+            self.synctex.replace_page_range(
+                start_page_1,
+                old_pages_u32,
+                &synctex_slice,
+                new_pages_u32,
+            );
+
+            self.master_pdf = stitched_pdf;
+            extract_page_count(&self.master_pdf).unwrap_or(new_len)
         } else {
             self.master_pdf.clone_from(&output.pdf_bytes);
             self.master_pages.clone_from(&output.page_specs);
             self.master_preview.clone_from(&output.preview_pages);
-            self.chapter_page_ranges =
-                compute_chapter_ranges(&graph.chapters, &self.master_preview);
+            self.chapter_page_ranges = if self.master_preview.is_empty() {
+                compute_chapter_ranges_from_synctex(&graph.chapters, &synctex_slice)
+            } else {
+                compute_chapter_ranges(&graph.chapters, &self.master_preview)
+            };
             self.synctex = synctex_slice;
             extract_page_count(&self.master_pdf).unwrap_or(self.master_preview.len().max(1))
         };
@@ -1209,6 +1353,19 @@ fn compute_chapter_ranges(
     ranges
 }
 
+fn compute_chapter_ranges_from_synctex(
+    chapters: &[ChapterUnit],
+    synctex: &SyncTexIndex,
+) -> BTreeMap<String, Range<usize>> {
+    let mut ranges = BTreeMap::new();
+    for unit in chapters {
+        if let Some(range) = synctex.page_range_for_file(&unit.rel_path) {
+            ranges.insert(unit.id.clone(), range);
+        }
+    }
+    ranges
+}
+
 fn shift_index(val: usize, delta: isize) -> usize {
     if delta >= 0 {
         val.saturating_add(delta.unsigned_abs())
@@ -1227,6 +1384,115 @@ fn find_in_path(binary: &str) -> Option<PathBuf> {
         let candidate = dir.join(binary);
         if candidate.is_file() {
             return Some(candidate);
+        }
+    }
+    None
+}
+
+fn stage_virtual_workspace(
+    stage_dir: &Path,
+    primary_input: &str,
+    virtual_files: &BTreeMap<PathBuf, String>,
+    seed_aux: Option<&[u8]>,
+) -> std::io::Result<PathBuf> {
+    if stage_dir.exists() {
+        let _ = fs::remove_dir_all(stage_dir);
+    }
+    fs::create_dir_all(stage_dir)?;
+    let driver_path = stage_dir.join("lrc_driver.tex");
+    fs::write(&driver_path, primary_input)?;
+    if let Some(aux) = seed_aux {
+        fs::write(stage_dir.join("lrc_driver.aux"), aux)?;
+    }
+    for (rel, content) in virtual_files {
+        let dest = stage_dir.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(dest, content)?;
+    }
+    Ok(driver_path)
+}
+
+fn build_texinputs(stage_dir: &Path, project_root: &Path) -> String {
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let existing = std::env::var("TEXINPUTS").unwrap_or_default();
+    format!(
+        "{}{sep}{}{sep}{existing}",
+        stage_dir.display(),
+        project_root.display()
+    )
+}
+
+fn build_tectonic_args(
+    input_path: &Path,
+    out_dir: &Path,
+    offline: bool,
+    bundle_path: Option<&Path>,
+) -> Vec<String> {
+    let mut args = vec![
+        "-X".to_string(),
+        "compile".to_string(),
+        "--synctex".to_string(),
+        "--outdir".to_string(),
+        out_dir.to_string_lossy().into_owned(),
+    ];
+    if offline {
+        args.push("--only-cached".to_string());
+    }
+    if let Some(bundle) = bundle_path {
+        args.push("-b".to_string());
+        args.push(bundle.to_string_lossy().into_owned());
+    }
+    args.push(input_path.to_string_lossy().into_owned());
+    args
+}
+
+fn build_xelatex_args(input_path: &Path, out_dir: &Path) -> Vec<String> {
+    vec![
+        "-interaction=nonstopmode".to_string(),
+        "-synctex=1".to_string(),
+        format!("-output-directory={}", out_dir.display()),
+        input_path.to_string_lossy().into_owned(),
+    ]
+}
+
+fn run_bib_tool(
+    env_override: &str,
+    default_bin: &str,
+    out_dir: &Path,
+    stem: &str,
+    raw_log: &mut String,
+) {
+    let bin = std::env::var_os(env_override)
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| find_in_path(default_bin));
+    let Some(exe) = bin else {
+        let _ = writeln!(
+            raw_log,
+            "Warning: bibliography tool `{default_bin}` not found."
+        );
+        return;
+    };
+    if let Ok(out) = Command::new(exe).current_dir(out_dir).arg(stem).output() {
+        let _ = writeln!(
+            raw_log,
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+fn read_synctex_from_dir(out_dir: &Path, stem: &str) -> Option<String> {
+    for ext in ["synctex.gz", "synctex"] {
+        let path = out_dir.join(format!("{stem}.{ext}"));
+        if path.is_file()
+            && let Ok(bytes) = fs::read(&path)
+            && let Ok(text) = decompress_maybe_gzip(&bytes)
+        {
+            return Some(text);
         }
     }
     None
@@ -1321,6 +1587,262 @@ mod tests {
                         && d.message.contains("Undefined control sequence"))
             );
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn system_backend_helpers_stage_workspace_build_args_and_read_synctex_gz() {
+        use std::io::Write as _;
+        use std::process::Stdio;
+
+        let tmp = std::env::temp_dir().join(format!("lrc_sys_helpers_{}", std::process::id()));
+        let stage = tmp.join("stage");
+        let out = tmp.join("out");
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::create_dir_all(&out);
+
+        let mut virtuals = BTreeMap::new();
+        virtuals.insert(
+            PathBuf::from("chapters/ch01.tex"),
+            "\\includegraphics{.lrc-cache/tikz/abc.pdf}\n".to_string(),
+        );
+        let driver = stage_virtual_workspace(
+            &stage,
+            "\\documentclass{report}\n",
+            &virtuals,
+            Some(b"\\newlabel{a}{1}\n"),
+        );
+        assert!(driver.is_ok());
+        assert!(stage.join("lrc_driver.tex").is_file());
+        assert!(stage.join("lrc_driver.aux").is_file());
+        assert!(stage.join("chapters/ch01.tex").is_file());
+
+        let texinputs = build_texinputs(&stage, &tmp);
+        assert!(texinputs.contains(&stage.to_string_lossy().into_owned()));
+
+        let tec_off = build_tectonic_args(
+            Path::new("d.tex"),
+            Path::new("out"),
+            true,
+            Some(Path::new("/tmp/academic.zip")),
+        );
+        assert!(tec_off.contains(&"--only-cached".to_string()));
+        assert!(tec_off.contains(&"-b".to_string()));
+        assert!(tec_off.contains(&"/tmp/academic.zip".to_string()));
+
+        let tec_on = build_tectonic_args(Path::new("d.tex"), Path::new("out"), false, None);
+        assert!(!tec_on.contains(&"--only-cached".to_string()));
+        assert!(!tec_on.contains(&"-b".to_string()));
+
+        let xe = build_xelatex_args(Path::new("d.tex"), Path::new("out"));
+        assert!(xe.contains(&"-synctex=1".to_string()));
+        assert!(xe.iter().any(|a| a.starts_with("-output-directory=")));
+
+        // Compress a real .synctex.gz file and confirm read_synctex_from_dir decodes it.
+        let synctex = "SyncTeX Version:1\nInput:1:main.tex\nContent:\n{1\nh1,3:10,20:30,40,0\n}\n";
+        if let Ok(mut child) = Command::new("gzip")
+            .arg("-c")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(synctex.as_bytes());
+            }
+            if let Ok(res) = child.wait_with_output()
+                && res.status.success()
+            {
+                let _ = fs::write(out.join("lrc_driver.synctex.gz"), res.stdout);
+                let loaded = read_synctex_from_dir(&out, "lrc_driver");
+                assert!(
+                    loaded
+                        .as_deref()
+                        .is_some_and(|s| s.contains("Input:1:main.tex"))
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    struct BinaryStitchMockBackend;
+
+    impl BinaryStitchMockBackend {
+        fn mk_pdf(count: usize) -> Vec<u8> {
+            let specs: Vec<PdfPageSpec> = (1..=count)
+                .map(|n| PdfPageSpec {
+                    page_number: u32::try_from(n).unwrap_or(1),
+                    header: format!("Binary Page {n}"),
+                    lines: vec![],
+                })
+                .collect();
+            build_pdf_document(&specs)
+        }
+    }
+
+    impl CompileBackend for BinaryStitchMockBackend {
+        fn name(&self) -> &'static str {
+            "binary-stitch-mock"
+        }
+
+        fn capabilities(&self) -> BackendCapabilities {
+            BackendCapabilities {
+                offline_capable: true,
+                supports_synctex: true,
+                supports_unicode_fonts: true,
+                supports_tikz_externalization: false,
+            }
+        }
+
+        fn compile(&self, req: &CompileRequest) -> Result<CompileOutput, BackendError> {
+            let (pdf_bytes, synctex) = if req.chapter_hint.is_some() {
+                // Edited chapter grows from 1 page to 2 pages.
+                let slice = SyncTexIndex::from_records(vec![
+                    (
+                        PathBuf::from("chapters/ch01.tex"),
+                        1,
+                        1,
+                        PdfRect {
+                            page: 1,
+                            x_pt: 56.0,
+                            y_pt: 72.0,
+                            width_pt: 400.0,
+                            height_pt: 16.0,
+                        },
+                    ),
+                    (
+                        PathBuf::from("chapters/ch01.tex"),
+                        20,
+                        1,
+                        PdfRect {
+                            page: 2,
+                            x_pt: 56.0,
+                            y_pt: 72.0,
+                            width_pt: 400.0,
+                            height_pt: 16.0,
+                        },
+                    ),
+                ]);
+                (Self::mk_pdf(2), slice)
+            } else {
+                // Initial full compile: ch01 on page 1, ch02 on page 2.
+                let full = SyncTexIndex::from_records(vec![
+                    (
+                        PathBuf::from("chapters/ch01.tex"),
+                        1,
+                        1,
+                        PdfRect {
+                            page: 1,
+                            x_pt: 56.0,
+                            y_pt: 72.0,
+                            width_pt: 400.0,
+                            height_pt: 16.0,
+                        },
+                    ),
+                    (
+                        PathBuf::from("chapters/ch02.tex"),
+                        1,
+                        1,
+                        PdfRect {
+                            page: 2,
+                            x_pt: 56.0,
+                            y_pt: 72.0,
+                            width_pt: 400.0,
+                            height_pt: 16.0,
+                        },
+                    ),
+                ]);
+                (Self::mk_pdf(2), full)
+            };
+
+            Ok(CompileOutput {
+                pdf_bytes,
+                synctex_text: Some(synctex.to_synctex_text()),
+                aux_bytes: Some(b"aux".to_vec()),
+                bbl_bytes: None,
+                raw_log: String::new(),
+                passes_run: 1,
+                page_specs: Vec::new(),
+                preview_pages: Vec::new(),
+            })
+        }
+
+        fn compile_tikz(
+            &self,
+            _standalone_tex: &str,
+            _project_root: &Path,
+            _offline: bool,
+        ) -> Result<Vec<u8>, BackendError> {
+            Ok(Self::mk_pdf(1))
+        }
+
+        fn stitch_pdf(
+            &self,
+            master_pdf: &[u8],
+            replace_range: Range<usize>,
+            slice_pdf: &[u8],
+        ) -> Option<Vec<u8>> {
+            let master_len = extract_page_count(master_pdf)?;
+            let slice_len = extract_page_count(slice_pdf)?;
+            let removed = replace_range
+                .end
+                .min(master_len)
+                .saturating_sub(replace_range.start.min(master_len));
+            Some(Self::mk_pdf(master_len - removed + slice_len))
+        }
+    }
+
+    #[test]
+    fn binary_backend_stitches_chapter_slice_and_shifts_synctex() {
+        let tmp = std::env::temp_dir().join(format!("lrc_bin_stitch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::create_dir_all(tmp.join("chapters"));
+        let _ = fs::write(
+            tmp.join("main.tex"),
+            "\\documentclass{report}\n\\begin{document}\n\\include{chapters/ch01}\n\\include{chapters/ch02}\n\\end{document}\n",
+        );
+        let _ = fs::write(tmp.join("chapters/ch01.tex"), "\\chapter{Một}\nNội dung.\n");
+        let _ = fs::write(tmp.join("chapters/ch02.tex"), "\\chapter{Hai}\nNội dung.\n");
+
+        let orch = BuildOrchestrator::new(&tmp, Box::new(BinaryStitchMockBackend), true);
+        assert!(orch.is_ok());
+        let Ok(mut orch) = orch else { return };
+
+        let full = orch.build(BuildMode::Full, &BTreeMap::new());
+        assert!(full.is_ok());
+        let Ok(full) = full else { return };
+        assert_eq!(full.telemetry.strategy, "full");
+        assert_eq!(full.telemetry.page_count, 2);
+        assert_eq!(
+            orch.forward_search(Path::new("chapters/ch02.tex"), 1)
+                .first()
+                .map(|r| r.page),
+            Some(2)
+        );
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            PathBuf::from("chapters/ch01.tex"),
+            "\\chapter{Một}\nNội dung dài hơn.\n".to_string(),
+        );
+        let fast = orch.build(BuildMode::Auto, &overrides);
+        assert!(fast.is_ok());
+        let Ok(fast) = fast else { return };
+        assert_eq!(fast.telemetry.strategy, "chapter-fast");
+        assert_eq!(fast.telemetry.page_count, 3);
+        assert_eq!(
+            orch.forward_search(Path::new("chapters/ch01.tex"), 20)
+                .first()
+                .map(|r| r.page),
+            Some(2)
+        );
+        assert_eq!(
+            orch.forward_search(Path::new("chapters/ch02.tex"), 1)
+                .first()
+                .map(|r| r.page),
+            Some(3)
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

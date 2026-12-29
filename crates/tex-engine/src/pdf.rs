@@ -137,15 +137,24 @@ pub fn stitch_chapter_pages(
     (merged, bytes)
 }
 
-/// Extracts the declared `/Count N` page count from a PDF buffer when present.
+/// Extracts the root `/Count N` page count from a PDF buffer when present.
 #[must_use]
 pub fn extract_page_count(pdf: &[u8]) -> Option<usize> {
     let text = String::from_utf8_lossy(pdf);
     let marker = "/Count ";
-    let idx = text.find(marker)?;
-    let rest = &text[idx + marker.len()..];
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse::<usize>().ok()
+    let mut best: Option<usize> = None;
+    let mut rest = text.as_ref();
+    while let Some(idx) = rest.find(marker) {
+        let after = &rest[idx + marker.len()..];
+        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+        if let Ok(count) = digits.parse::<usize>()
+            && count > 0
+        {
+            best = Some(best.map_or(count, |prev| prev.max(count)));
+        }
+        rest = after;
+    }
+    best
 }
 
 fn build_page_stream(page: &PdfPageSpec) -> String {
@@ -331,5 +340,8 @@ mod tests {
             ),
             "aaaaaaaaaaaaaaaaa d D eeeeeeeeeee iiiii ooooooooooooooooo uuuuuuuuuuu yyyyy - \"hi\""
         );
+
+        let nested = b"1 0 obj\n<< /Type /Pages /Count 3 >>\nendobj\n2 0 obj\n<< /Type /Pages /Count 12 >>\nendobj\n";
+        assert_eq!(extract_page_count(nested), Some(12));
     }
 }

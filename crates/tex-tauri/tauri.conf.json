@@ -9,6 +9,7 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "lrc — Swiss Minimalist LaTeX Studio",
         "width": 1440,
         "height": 900,
@@ -19,16 +20,14 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'"
+      "csp": "default-src 'self'; img-src 'self' data: blob:; frame-src 'self' blob:; object-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'"
     }
   },
   "bundle": {
     "active": true,
     "targets": ["dmg", "app"],
-    "resources": [
-      "resources/bundles/academic.ttb",
-      "resources/bin/biber"
-    ],
+    "icon": ["icons/icon.png"],
+    "resources": ["resources/**/*"],
     "macOS": {
       "minimumSystemVersion": "13.0"
     }

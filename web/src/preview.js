@@ -9,22 +9,76 @@ export class PaperPreview {
     this.pages = [];
     this.zoom = 1.0;
     this.highlight = null;
+    this.viewMode = "paper";
+    this.pdfUrl = "";
+    this.pdfPageCount = 0;
+    this.pdfIframe = null;
 
     this.scrollEl.addEventListener("scroll", () => this.updatePageIndicator());
   }
 
   setZoom(nextZoom) {
     this.zoom = Math.max(0.6, Math.min(1.6, nextZoom));
-    this.mountEl.style.transform = `scale(${this.zoom})`;
+    if (this.viewMode === "paper") {
+      this.mountEl.style.transform = `scale(${this.zoom})`;
+    }
     this.callbacks.onZoomChange?.(Math.round(this.zoom * 100));
   }
 
+  setViewMode(mode) {
+    const next = mode === "pdf" ? "pdf" : "paper";
+    this.viewMode = next;
+    const isPdf = next === "pdf";
+    this.scrollEl.classList.toggle("pdf-mode", isPdf);
+    this.mountEl.classList.toggle("pdf-mode", isPdf);
+    if (isPdf) {
+      this.mountEl.style.transform = "";
+      this.renderPdfFrame();
+    } else {
+      this.pdfIframe = null;
+      this.mountEl.style.transform = `scale(${this.zoom})`;
+      this.renderPaperDom(this.pages);
+    }
+    this.updatePageIndicator();
+  }
+
+  setPdfUrl(url, pageCount = 0) {
+    this.pdfUrl = url || "";
+    this.pdfPageCount = pageCount || 0;
+    if (this.viewMode === "pdf") {
+      this.renderPdfFrame();
+      this.updatePageIndicator();
+    }
+  }
+
+  renderPdfFrame() {
+    if (!this.pdfIframe) {
+      this.mountEl.innerHTML = "";
+      const iframe = document.createElement("iframe");
+      iframe.className = "pdf-embed";
+      iframe.title = "Compiled PDF Preview";
+      this.pdfIframe = iframe;
+      this.mountEl.appendChild(iframe);
+    }
+    const target = this.pdfUrl ? `${this.pdfUrl}#toolbar=0&navpanes=0` : "about:blank";
+    if (this.pdfIframe.getAttribute("src") !== target) {
+      this.pdfIframe.setAttribute("src", target);
+    }
+  }
+
   renderPages(pages) {
-    const savedScrollTop = this.scrollEl.scrollTop;
     this.pages = pages || [];
+    if (this.viewMode !== "paper") {
+      return;
+    }
+    this.renderPaperDom(this.pages);
+  }
+
+  renderPaperDom(pages) {
+    const savedScrollTop = this.scrollEl.scrollTop;
 
     const frag = document.createDocumentFragment();
-    for (const page of this.pages) {
+    for (const page of pages) {
       const sheet = document.createElement("article");
       sheet.className = "paper-page";
       sheet.dataset.page = String(page.page);
@@ -94,6 +148,7 @@ export class PaperPreview {
 
   highlightRect(rect) {
     this.highlight = rect;
+    if (this.viewMode !== "paper") return;
     for (const el of this.mountEl.querySelectorAll(".synctex-highlight")) {
       el.classList.remove("synctex-highlight");
     }
@@ -119,6 +174,14 @@ export class PaperPreview {
   }
 
   updatePageIndicator() {
+    if (this.viewMode === "pdf") {
+      if (this.pdfPageCount > 0) {
+        this.callbacks.onPageChange?.(1, this.pdfPageCount);
+      } else {
+        this.callbacks.onPageChange?.(0, 0);
+      }
+      return;
+    }
     const total = this.pages.length;
     if (!total) {
       this.callbacks.onPageChange?.(0, 0);

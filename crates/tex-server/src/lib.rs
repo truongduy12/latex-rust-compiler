@@ -3,6 +3,7 @@
 
 pub mod http;
 pub mod json;
+pub mod rpc;
 
 use std::collections::BTreeMap;
 use std::fs;

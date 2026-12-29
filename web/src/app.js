@@ -14,6 +14,7 @@ const state = {
   rawLog: "",
   building: false,
   queuedBuild: false,
+  userPinnedView: false,
 };
 
 const el = (id) => document.getElementById(id);
@@ -103,6 +104,12 @@ async function openFile(path) {
   updateEditorDiagnostics();
 }
 
+function setActiveViewButton(view) {
+  for (const btn of document.querySelectorAll("[data-view]")) {
+    btn.classList.toggle("active", btn.dataset.view === view);
+  }
+}
+
 async function runBuild(overrideMode) {
   if (state.building) {
     state.queuedBuild = true;
@@ -114,10 +121,15 @@ async function runBuild(overrideMode) {
     const res = await bridge.build(overrideMode || state.mode, state.overrides);
     if (res.telemetry) {
       updateTelemetry(res.telemetry);
-      el("btn-open-pdf").href = `/api/pdf/${res.telemetry.revision}`;
     }
-    if (res.preview_pages) {
+    const pdfUrl = await bridge.getPdfUrl(res.telemetry?.revision ?? 0);
+    el("btn-open-pdf").href = pdfUrl || "#";
+    preview.setPdfUrl(pdfUrl, res.telemetry?.page_count || 0);
+    if (res.preview_pages && res.preview_pages.length > 0) {
       preview.renderPages(res.preview_pages);
+    } else if (!state.userPinnedView) {
+      setActiveViewButton("pdf");
+      preview.setViewMode("pdf");
     }
     state.diagnostics = res.diagnostics || [];
     state.rawLog = res.raw_log || "";
@@ -302,6 +314,15 @@ function wireChrome() {
 
   el("btn-zoom-in").addEventListener("click", () => preview.setZoom(preview.zoom + 0.1));
   el("btn-zoom-out").addEventListener("click", () => preview.setZoom(preview.zoom - 0.1));
+
+  for (const btn of document.querySelectorAll("[data-view]")) {
+    btn.addEventListener("click", () => {
+      state.userPinnedView = true;
+      const view = btn.dataset.view;
+      setActiveViewButton(view);
+      preview.setViewMode(view);
+    });
+  }
 
   el("btn-diag-toggle").addEventListener("click", () => {
     el("diag-drawer").classList.toggle("collapsed");

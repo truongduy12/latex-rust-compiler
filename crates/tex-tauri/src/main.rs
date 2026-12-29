@@ -1,18 +1,18 @@
 #![forbid(unsafe_code)]
-//! Thin Tauri v2 desktop wrapper delegating 1-1 to `tex_engine::BuildOrchestrator`.
+//! Thin Tauri v2 desktop wrapper delegating 1-1 to `tex_server::rpc::RpcService`.
 //!
 //! Zero compiler logic lives in this crate; all parsing, caching, slicing,
 //! diagnostics, and `SyncTeX` operations are shared identically with `tex-server`.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
 
-use tex_engine::{BuildMode, BuildOrchestrator, CompileBackend, MockBackend};
+use tauri::Emitter;
+use tex_engine::{BuildMode, BuildOrchestrator, CompileBackend, MockBackend, SystemTexBackend};
+use tex_server::rpc::RpcService;
 
 struct AppState {
-    root_dir: PathBuf,
-    orchestrator: Mutex<BuildOrchestrator>,
+    rpc: RpcService,
 }
 
 fn create_backend() -> Box<dyn CompileBackend> {
@@ -20,11 +20,50 @@ fn create_backend() -> Box<dyn CompileBackend> {
     if let Some(cfg) = tex_backend_tectonic::OfflineBundleConfig::discover_macos() {
         return Box::new(tex_backend_tectonic::TectonicBackend::new(cfg));
     }
+    if let Some(sys) = SystemTexBackend::detect() {
+        return Box::new(sys);
+    }
     Box::new(MockBackend::new())
 }
 
+#[allow(clippy::needless_pass_by_value)]
+#[tauri::command]
+fn get_project(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    state
+        .rpc
+        .project_json()
+        .map(|val| val.to_json())
+        .map_err(|(_, msg)| msg)
+}
+
+#[allow(clippy::needless_pass_by_value)]
+#[tauri::command]
+fn read_file(state: tauri::State<'_, AppState>, path: String) -> Result<String, String> {
+    state
+        .rpc
+        .read_file_json(&path)
+        .map(|val| val.to_json())
+        .map_err(|(_, msg)| msg)
+}
+
+#[allow(clippy::needless_pass_by_value)]
+#[tauri::command]
+fn save_file(
+    state: tauri::State<'_, AppState>,
+    path: String,
+    content: String,
+) -> Result<String, String> {
+    state
+        .rpc
+        .save_file_json(&path, &content)
+        .map(|val| val.to_json())
+        .map_err(|(_, msg)| msg)
+}
+
+#[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
 fn build_project(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     mode: String,
     overrides: BTreeMap<String, String>,
@@ -38,56 +77,52 @@ fn build_project(
         .into_iter()
         .map(|(k, v)| (PathBuf::from(k), v))
         .collect();
-    let mut orch = state
-        .orchestrator
-        .lock()
-        .map_err(|_| "orchestrator mutex poisoned".to_string())?;
-    let res = orch.build(parsed_mode, &map)?;
-    Ok(format!(
-        "{{\"success\":{},\"revision\":{},\"total_ms\":{},\"strategy\":\"{}\"}}",
-        res.success, res.telemetry.revision, res.telemetry.total_ms, res.telemetry.strategy
-    ))
+    let (response, event) = state
+        .rpc
+        .build_with_overrides(parsed_mode, &map)
+        .map_err(|(_, msg)| msg)?;
+    let _ = app.emit("build-completed", event.to_json());
+    Ok(response.to_json())
 }
 
+#[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
-fn synctex_inverse(
-    state: tauri::State<'_, AppState>,
-    page: u32,
-    x_pt: f64,
-    y_pt: f64,
-) -> Result<Option<(String, u32)>, String> {
-    let orch = state
-        .orchestrator
-        .lock()
-        .map_err(|_| "orchestrator mutex poisoned".to_string())?;
-    Ok(orch
-        .inverse_search(page, x_pt, y_pt)
-        .map(|loc| (loc.file.to_string_lossy().into_owned(), loc.line)))
+fn get_pdf_base64(state: tauri::State<'_, AppState>) -> Option<String> {
+    state.rpc.latest_pdf_base64()
 }
 
+#[allow(clippy::needless_pass_by_value)]
 #[tauri::command]
-fn project_root(state: tauri::State<'_, AppState>) -> String {
-    state.root_dir.to_string_lossy().into_owned()
+fn synctex_forward(state: tauri::State<'_, AppState>, file: String, line: u32) -> String {
+    state.rpc.synctex_forward_json(&file, line).to_json()
+}
+
+#[allow(clippy::needless_pass_by_value)]
+#[tauri::command]
+fn synctex_inverse(state: tauri::State<'_, AppState>, page: u32, x_pt: f64, y_pt: f64) -> String {
+    state.rpc.synctex_inverse_json(page, x_pt, y_pt).to_json()
 }
 
 fn main() {
-    let root_dir = std::env::args()
-        .nth(1)
-        .map_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), PathBuf::from);
+    let root_dir = std::env::args().nth(1).map_or_else(
+        || std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        PathBuf::from,
+    );
     let backend = create_backend();
     let orchestrator = BuildOrchestrator::new(&root_dir, backend, true)
         .expect("failed to initialize lrc cache directory");
-
-    let state = AppState {
-        root_dir,
-        orchestrator: Mutex::new(orchestrator),
-    };
+    let rpc =
+        RpcService::new(root_dir, orchestrator).expect("failed to initialize lrc RPC service");
 
     tauri::Builder::default()
-        .manage(state)
+        .manage(AppState { rpc })
         .invoke_handler(tauri::generate_handler![
-            project_root,
+            get_project,
+            read_file,
+            save_file,
             build_project,
+            get_pdf_base64,
+            synctex_forward,
             synctex_inverse
         ])
         .run(tauri::generate_context!())

@@ -27,4 +27,7 @@ rustc-ice-*.txt
 .lrc-cache/
 web/node_modules/
 web/dist/
+crates/tex-tauri/gen/
+crates/tex-backend-tectonic/Cargo.lock
+crates/tex-tauri/Cargo.lock
 

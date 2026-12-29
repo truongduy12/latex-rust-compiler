@@ -57,6 +57,10 @@ class HttpSseBridge {
     return res.json();
   }
 
+  async getPdfUrl(revision) {
+    return `/api/pdf/${revision}`;
+  }
+
   subscribeEvents(onEvent) {
     if (this.eventSource) this.eventSource.close();
     const es = new EventSource("/api/events");
@@ -73,18 +77,88 @@ class HttpSseBridge {
 }
 
 class TauriIpcBridge extends HttpSseBridge {
-  async build(mode, overrides) {
+  constructor() {
+    super();
+    this.pdfBlobUrl = null;
+  }
+
+  async invokeJson(cmd, args) {
     const invoke = window.__TAURI__?.core?.invoke;
-    if (!invoke) return super.build(mode, overrides);
-    const raw = await invoke("build_project", { mode, overrides });
+    if (!invoke) return null;
+    const raw = await invoke(cmd, args);
     return typeof raw === "string" ? JSON.parse(raw) : raw;
   }
 
+  async getProject() {
+    const res = await this.invokeJson("get_project");
+    return res ?? super.getProject();
+  }
+
+  async readFile(path) {
+    const res = await this.invokeJson("read_file", { path });
+    return res ?? super.readFile(path);
+  }
+
+  async saveFile(path, content) {
+    const res = await this.invokeJson("save_file", { path, content });
+    return res ?? super.saveFile(path, content);
+  }
+
+  async build(mode, overrides) {
+    const res = await this.invokeJson("build_project", { mode, overrides });
+    return res ?? super.build(mode, overrides);
+  }
+
+  async forwardSearch(file, line) {
+    const res = await this.invokeJson("synctex_forward", { file, line });
+    return res ?? super.forwardSearch(file, line);
+  }
+
   async inverseSearch(page, xPt, yPt) {
+    const res = await this.invokeJson("synctex_inverse", { page, xPt, yPt });
+    return res ?? super.inverseSearch(page, xPt, yPt);
+  }
+
+  async getPdfUrl(revision) {
     const invoke = window.__TAURI__?.core?.invoke;
-    if (!invoke) return super.inverseSearch(page, xPt, yPt);
-    const result = await invoke("synctex_inverse", { page, xPt, yPt });
-    return { location: result ? { file: result[0], line: result[1], column: 1 } : null };
+    if (!invoke) return super.getPdfUrl(revision);
+    const b64 = await invoke("get_pdf_base64");
+    if (!b64) return "";
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    if (this.pdfBlobUrl) {
+      URL.revokeObjectURL(this.pdfBlobUrl);
+    }
+    this.pdfBlobUrl = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
+    return this.pdfBlobUrl;
+  }
+
+  subscribeEvents(onEvent) {
+    const listen = window.__TAURI__?.event?.listen;
+    if (!listen) return super.subscribeEvents(onEvent);
+    let disposed = false;
+    let unlisten = null;
+    listen("build-completed", (ev) => {
+      try {
+        const payload = typeof ev.payload === "string" ? JSON.parse(ev.payload) : ev.payload;
+        onEvent(payload);
+      } catch {
+        // Ignore malformed event payloads
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
   }
 }
 

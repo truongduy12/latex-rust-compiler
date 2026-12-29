@@ -17,6 +17,13 @@ export class LatexEditor {
     this.gutter = document.createElement("div");
     this.gutter.className = "editor-gutter";
 
+    this.codeWrap = document.createElement("div");
+    this.codeWrap.className = "editor-code-wrap";
+
+    this.highlight = document.createElement("pre");
+    this.highlight.className = "editor-highlight";
+    this.highlight.setAttribute("aria-hidden", "true");
+
     this.textarea = document.createElement("textarea");
     this.textarea.className = "editor-textarea";
     this.textarea.spellcheck = false;
@@ -24,16 +31,20 @@ export class LatexEditor {
     this.textarea.autocomplete = "off";
     this.textarea.setAttribute("aria-label", "LaTeX source editor");
 
+    this.codeWrap.append(this.highlight, this.textarea);
+
     this.popup = document.createElement("div");
     this.popup.className = "autocomplete-popup hidden";
 
-    this.mount.append(this.gutter, this.textarea, this.popup);
+    this.mount.append(this.gutter, this.codeWrap, this.popup);
     this.bindEvents();
+    this.renderHighlight();
     this.renderGutter();
   }
 
   setValue(text) {
     this.textarea.value = text;
+    this.renderHighlight();
     this.renderGutter();
     this.updateCursorLabel();
   }
@@ -70,6 +81,8 @@ export class LatexEditor {
     this.textarea.setSelectionRange(offset, offset + (lines[target - 1]?.length || 0));
     const lineHeight = 12.5 * 1.65;
     this.textarea.scrollTop = Math.max(0, (target - 6) * lineHeight);
+    this.highlight.scrollTop = this.textarea.scrollTop;
+    this.highlight.scrollLeft = this.textarea.scrollLeft;
     this.updateCursorLabel();
   }
 
@@ -81,6 +94,7 @@ export class LatexEditor {
     const pos = start + text.length;
     this.textarea.setSelectionRange(pos, pos);
     this.textarea.focus();
+    this.renderHighlight();
     this.renderGutter();
     this.scheduleChange();
   }
@@ -93,18 +107,23 @@ export class LatexEditor {
   bindEvents() {
     this.textarea.addEventListener("scroll", () => {
       this.gutter.scrollTop = this.textarea.scrollTop;
+      this.highlight.scrollTop = this.textarea.scrollTop;
+      this.highlight.scrollLeft = this.textarea.scrollLeft;
     });
 
     // Strict macOS Vietnamese IME composition guard (Telex/VNI)
     this.textarea.addEventListener("compositionstart", () => {
       this.isComposing = true;
+      this.codeWrap.classList.add("composing");
       clearTimeout(this.debounceTimer);
       this.callbacks.onImeChange?.(true);
     });
 
     this.textarea.addEventListener("compositionend", () => {
       this.isComposing = false;
+      this.codeWrap.classList.remove("composing");
       this.callbacks.onImeChange?.(false);
+      this.renderHighlight();
       this.renderGutter();
       this.updateAutocomplete();
       this.scheduleChange();
@@ -112,6 +131,7 @@ export class LatexEditor {
 
     this.textarea.addEventListener("input", () => {
       if (this.isComposing) return;
+      this.renderHighlight();
       this.renderGutter();
       this.updateCursorLabel();
       this.updateAutocomplete();
@@ -175,6 +195,12 @@ export class LatexEditor {
         this.callbacks.onDebouncedBuild?.();
       }
     }, 250);
+  }
+
+  renderHighlight() {
+    this.highlight.innerHTML = highlightLatex(this.textarea.value);
+    this.highlight.scrollTop = this.textarea.scrollTop;
+    this.highlight.scrollLeft = this.textarea.scrollLeft;
   }
 
   renderGutter() {
@@ -261,6 +287,7 @@ export class LatexEditor {
     const nextPos = this.acReplaceStart + item.key.length;
     this.textarea.setSelectionRange(nextPos, nextPos);
     this.hidePopup();
+    this.renderHighlight();
     this.renderGutter();
     this.scheduleChange();
   }
@@ -268,4 +295,97 @@ export class LatexEditor {
   hidePopup() {
     this.popup.classList.add("hidden");
   }
+}
+
+function escapeHtml(text) {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+function isEscaped(line, index) {
+  let slashes = 0;
+  for (let i = index - 1; i >= 0 && line[i] === "\\"; i--) {
+    slashes++;
+  }
+  return slashes % 2 === 1;
+}
+
+function highlightLatexLine(line) {
+  let out = "";
+  let i = 0;
+  const len = line.length;
+  let inMath = false;
+
+  while (i < len) {
+    const ch = line[i];
+
+    // Unescaped % starts a comment to end of line
+    if (ch === "%" && !isEscaped(line, i)) {
+      out += `<span class="tok-comment">${escapeHtml(line.slice(i))}</span>`;
+      break;
+    }
+
+    // Inline math $...$
+    if (ch === "$" && !isEscaped(line, i)) {
+      inMath = !inMath;
+      out += `<span class="tok-math">$</span>`;
+      i++;
+      continue;
+    }
+
+    if (inMath) {
+      let j = i;
+      while (j < len && !(line[j] === "$" && !isEscaped(line, j))) {
+        if (line[j] === "%" && !isEscaped(line, j)) break;
+        j++;
+      }
+      out += `<span class="tok-math">${escapeHtml(line.slice(i, j))}</span>`;
+      i = j;
+      continue;
+    }
+
+    // Backslash commands and \begin{...} / \end{...} / \[ / \]
+    if (ch === "\\") {
+      if (i + 1 < len && (line[i + 1] === "[" || line[i + 1] === "]")) {
+        out += `<span class="tok-math">${escapeHtml(line.slice(i, i + 2))}</span>`;
+        i += 2;
+        continue;
+      }
+      const rest = line.slice(i);
+      const envMatch = rest.match(/^\\(?:begin|end)\{[^}]*\}/);
+      if (envMatch) {
+        out += `<span class="tok-env">${escapeHtml(envMatch[0])}</span>`;
+        i += envMatch[0].length;
+        continue;
+      }
+      const cmdMatch = rest.match(/^\\[a-zA-Z@]+\*?/);
+      if (cmdMatch) {
+        out += `<span class="tok-cmd">${escapeHtml(cmdMatch[0])}</span>`;
+        i += cmdMatch[0].length;
+        continue;
+      }
+      if (i + 1 < len) {
+        out += `<span class="tok-cmd">${escapeHtml(line.slice(i, i + 2))}</span>`;
+        i += 2;
+        continue;
+      }
+    }
+
+    if (ch === "{" || ch === "}" || ch === "[" || ch === "]") {
+      out += `<span class="tok-brace">${ch}</span>`;
+      i++;
+      continue;
+    }
+
+    out += escapeHtml(ch);
+    i++;
+  }
+  return out;
+}
+
+function highlightLatex(source) {
+  const lines = source.split("\n");
+  return lines.map(highlightLatexLine).join("\n") + "\n";
 }

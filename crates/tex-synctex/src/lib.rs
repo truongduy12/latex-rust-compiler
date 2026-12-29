@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 /// Rectangle in PDF page points (origin top-left for UI overlays).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -84,6 +86,15 @@ pub struct SyncTexIndex {
 }
 
 impl SyncTexIndex {
+    /// Parses plain or gzip-compressed (`.synctex.gz`) `SyncTeX` v1 bytes into an index.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if gzip decompression fails.
+    pub fn parse_maybe_gzip(bytes: &[u8]) -> io::Result<Self> {
+        let text = decompress_maybe_gzip(bytes)?;
+        Ok(Self::parse(&text))
+    }
+
     /// Parses uncompressed `SyncTeX` v1 text into an index.
     #[must_use]
     pub fn parse(text: &str) -> Self {
@@ -239,6 +250,41 @@ impl SyncTexIndex {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
+    }
+
+    /// Returns the highest 1-indexed page number present in the index, or `0` if empty.
+    #[must_use]
+    pub fn max_page(&self) -> u32 {
+        self.records.iter().map(|r| r.rect.page).max().unwrap_or(0)
+    }
+
+    /// Returns the 0-indexed half-open page range covering all records belonging to `file`.
+    #[must_use]
+    pub fn page_range_for_file(&self, file: &Path) -> Option<std::ops::Range<usize>> {
+        let target = normalize_path(&file.to_string_lossy());
+        let matching_ids: Vec<u32> = self
+            .inputs
+            .iter()
+            .filter_map(|(&id, p)| (paths_match(p, &target)).then_some(id))
+            .collect();
+        if matching_ids.is_empty() {
+            return None;
+        }
+
+        let mut min_page = u32::MAX;
+        let mut max_page = 0_u32;
+        for rec in &self.records {
+            if matching_ids.contains(&rec.input_id) {
+                min_page = min_page.min(rec.rect.page);
+                max_page = max_page.max(rec.rect.page);
+            }
+        }
+        if max_page == 0 || min_page == 0 || min_page > max_page {
+            return None;
+        }
+        let start = usize::try_from(min_page - 1).ok()?;
+        let end = usize::try_from(max_page).ok()?;
+        Some(start..end)
     }
 
     /// Serializes this index as valid `SyncTeX` v1 text (in scaled points).
@@ -402,9 +448,92 @@ fn paths_match(a: &Path, b: &Path) -> bool {
     a == b || a.ends_with(b) || b.ends_with(a)
 }
 
+/// Decompresses gzip-encoded `SyncTeX` bytes (`.synctex.gz`) using the system `gzip -dc`
+/// command, or returns plain UTF-8 bytes directly when no gzip header is present.
+///
+/// # Errors
+/// Returns an `io::Error` if `gzip` cannot be launched or rejects corrupt input.
+pub fn decompress_maybe_gzip(bytes: &[u8]) -> io::Result<String> {
+    if !bytes.starts_with(&[0x1f, 0x8b]) {
+        return Ok(String::from_utf8_lossy(bytes).into_owned());
+    }
+
+    let mut child = Command::new("gzip")
+        .arg("-dc")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(bytes);
+    }
+
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("gzip decompression failed: {}", stderr.trim()),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gzip_bytes(input: &[u8]) -> Option<Vec<u8>> {
+        let mut child = Command::new("gzip")
+            .arg("-c")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(input).ok()?;
+        }
+        let out = child.wait_with_output().ok()?;
+        out.status.success().then_some(out.stdout)
+    }
+
+    #[test]
+    fn decompresses_synctex_gz_passthrough_and_rejects_corrupt() {
+        let sample = "\
+SyncTeX Version:1
+Input:1:chapters/ch01.tex
+Unit:1
+Magnification:1000
+Content:
+{1
+h1,7:4736286,7893811:26312704,1052508,0
+}
+";
+        let plain = SyncTexIndex::parse_maybe_gzip(sample.as_bytes());
+        assert!(plain.is_ok());
+        if let Ok(idx) = plain {
+            assert_eq!(idx.len(), 1);
+        }
+
+        let compressed = gzip_bytes(sample.as_bytes());
+        assert!(compressed.is_some());
+        if let Some(gz) = compressed {
+            assert!(gz.starts_with(&[0x1f, 0x8b]));
+            let parsed = SyncTexIndex::parse_maybe_gzip(&gz);
+            assert!(parsed.is_ok());
+            if let Ok(idx) = parsed {
+                let fwd = idx.forward_search(Path::new("chapters/ch01.tex"), 7);
+                assert_eq!(fwd.len(), 1);
+                assert_eq!(fwd[0].page, 1);
+                let inv = idx.inverse_search(1, fwd[0].x_pt + 5.0, fwd[0].y_pt + 2.0);
+                assert_eq!(inv.map(|loc| loc.line), Some(7));
+            }
+        }
+
+        assert!(SyncTexIndex::parse_maybe_gzip(&[0x1f, 0x8b, 0x00, 0xff]).is_err());
+    }
 
     #[test]
     fn roundtrip_forward_inverse_and_chapter_remap() {
@@ -540,6 +669,51 @@ h1,18:6578176,19734528:13156352,986726,0
         assert_eq!(
             master.inverse_search(3, 60.0, 75.0).map(|l| l.file),
             Some(PathBuf::from("ch03.tex"))
+        );
+    }
+
+    #[test]
+    fn reports_max_page_and_page_ranges_per_file() {
+        let empty = SyncTexIndex::default();
+        assert_eq!(empty.max_page(), 0);
+        assert_eq!(empty.page_range_for_file(Path::new("ch01.tex")), None);
+
+        let mk = |file: &str, line: u32, page: u32| {
+            (
+                PathBuf::from(file),
+                line,
+                1,
+                PdfRect {
+                    page,
+                    x_pt: 56.0,
+                    y_pt: 72.0,
+                    width_pt: 400.0,
+                    height_pt: 16.0,
+                },
+            )
+        };
+        let idx = SyncTexIndex::from_records(vec![
+            mk("chapters/ch01.tex", 1, 1),
+            mk("chapters/ch02.tex", 1, 2),
+            mk("chapters/ch02.tex", 20, 4),
+            mk("chapters/ch03.tex", 1, 5),
+        ]);
+        assert_eq!(idx.max_page(), 5);
+        assert_eq!(
+            idx.page_range_for_file(Path::new("chapters/ch01.tex")),
+            Some(0..1)
+        );
+        assert_eq!(
+            idx.page_range_for_file(Path::new("chapters/ch02.tex")),
+            Some(1..4)
+        );
+        assert_eq!(
+            idx.page_range_for_file(Path::new("chapters/ch03.tex")),
+            Some(4..5)
+        );
+        assert_eq!(
+            idx.page_range_for_file(Path::new("chapters/missing.tex")),
+            None
         );
     }
 }
