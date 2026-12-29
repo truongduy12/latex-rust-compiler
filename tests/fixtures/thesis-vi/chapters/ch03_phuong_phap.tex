@@ -1,0 +1,30 @@
+\chapter{Phương pháp đề xuất}
+\label{chap:method}
+
+Chương này mô tả kiến trúc bộ tăng tốc biên dịch \texttt{lrc} dựa trên chiến lược \textit{Single Source of Truth}: luôn xuất PDF thật qua backend TeX/XeTeX nhúng sẵn thay vì mô phỏng HTML lệch bố cục.
+
+\section{Kiến trúc đường ống tăng dần}
+\label{sec:pipeline}
+
+Hình~\ref{fig:pipeline} minh họa luồng xử lý từ thời điểm người dùng gõ phím (sau bước debouncing và chờ kết thúc bộ gõ tiếng Việt IME) đến khi cập nhật PDF và SyncTeX.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[node distance=1.2cm, >=Stealth]
+    \node[pipeline] (ast) {Incremental AST};
+    \node[pipeline, right=of ast] (dag) {Project DAG};
+    \node[pipeline, right=of dag] (slice) {Slicer \& Cache};
+    \node[pipeline, right=of slice] (tex) {TeX Backend};
+    \draw[->, thick] (ast) -- (dag);
+    \draw[->, thick] (dag) -- (slice);
+    \draw[->, thick, swissred] (slice) -- (tex);
+  \end{tikzpicture}
+  \caption{Sơ đồ kiến trúc đường ống biên dịch tăng dần \texttt{lrc}.}
+  \label{fig:pipeline}
+\end{figure}
+
+\section{Cô lập chương và ghép PDF}
+\label{sec:slicing}
+
+Khi chỉ một chương $C_k$ thay đổi nội dung văn bản (xem công thức~\eqref{eq:cache-key}), hệ thống giữ nguyên tệp \texttt{.aux} từ lần biên dịch đầy đủ gần nhất và chỉ tổng hợp lại vùng trang thuộc chương $C_k$.
+Các tệp đồ họa TikZ chưa thay đổi được thay thế trong bộ nhớ ảo bằng lệnh \texttt{\textbackslash includegraphics}.

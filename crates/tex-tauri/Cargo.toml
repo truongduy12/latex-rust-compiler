@@ -1,0 +1,29 @@
+[package]
+name = "tex-tauri"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Thin Tauri v2 macOS desktop shell wrapping tex-engine and the Swiss Minimalist UI"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "2", features = [] }
+tex-engine = { path = "../tex-engine" }
+tex-graph = { path = "../tex-graph" }
+tex-synctex = { path = "../tex-synctex" }
+tex-backend-tectonic = { path = "../tex-backend-tectonic", optional = true }
+
+[features]
+default = []
+bundled-tectonic = ["dep:tex-backend-tectonic"]
+
+[lints.rust]
+unsafe_code = "warn"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"

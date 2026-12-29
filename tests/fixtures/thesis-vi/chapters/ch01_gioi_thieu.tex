@@ -1,0 +1,29 @@
+\chapter{Giới thiệu}
+\label{chap:intro}
+
+Trong nghiên cứu khoa học và soạn thảo luận văn dài từ 100 đến 300 trang, thời gian biên dịch LaTeX truyền thống thường kéo dài từ 15 đến 45 giây cho mỗi lần chỉnh sửa nhỏ \cite{knuth1984tex,lamport1994latex}.
+Sự chậm trễ này làm gián đoạn dòng suy nghĩ của tác giả, đặc biệt khi tài liệu chứa nhiều biểu đồ vector TikZ và PGFPlots phức tạp.
+
+\section{Đặt vấn đề}
+\label{sec:problem}
+
+Các công cụ truyền thống như \texttt{pdflatex} hoặc \texttt{xelatex} thường biên dịch lại toàn bộ tài liệu qua nhiều lượt (\textit{multi-pass}) ngay cả khi người viết chỉ sửa một dấu phẩy ở Chương~\ref{chap:exp}.
+Các hướng tiếp cận hiện đại như Tectonic \cite{tectonic2024} hay Typst \cite{typst2023} cho thấy việc đóng gói phụ thuộc và biên dịch tăng dần giúp cải thiện đáng kể trải nghiệm học thuật.
+
+\section{Mục tiêu và đóng góp}
+\label{sec:goals}
+
+\begin{enumerate}
+  \item Xây dựng lõi phân tích cú pháp LaTeX tăng dần và đồ thị phụ thuộc nhiều tệp bằng Rust.
+  \item Tách và lưu bộ đệm (\textit{content-addressed cache}) cho các khối hình vẽ TikZ và PGFPlots.
+  \item Cô lập chương đang chỉnh sửa để cập nhật PDF nhanh trong khi bảo toàn số trang và tham chiếu chéo từ tệp \texttt{.aux}.
+\end{enumerate}
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[remember picture, overlay]
+    \node[anchor=north east, text=swissred, font=\scriptsize] at (current page.north east) {DRAFT};
+  \end{tikzpicture}
+  \caption{Dấu nước dùng \texttt{remember picture} (không được tách ra bộ đệm độc lập).}
+  \label{fig:watermark}
+\end{figure}

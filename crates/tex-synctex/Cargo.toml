@@ -1,0 +1,10 @@
+[package]
+name = "tex-synctex"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Bidirectional SyncTeX v1 index with ChapterPageMap remapping for lrc"
+
+[lints]
+workspace = true

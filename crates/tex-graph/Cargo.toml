@@ -1,0 +1,15 @@
+[package]
+name = "tex-graph"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Multi-file LaTeX dependency DAG, outline builder, and dirty-set planner for lrc"
+
+[dependencies]
+tex-ast = { path = "../tex-ast" }
+tex-bib = { path = "../tex-bib" }
+tex-cache = { path = "../tex-cache" }
+
+[lints]
+workspace = true

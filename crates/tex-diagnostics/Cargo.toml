@@ -1,0 +1,13 @@
+[package]
+name = "tex-diagnostics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Structured XeTeX/LaTeX/BibTeX/Biber log parser with actionable hints for lrc"
+
+[dependencies]
+tex-ast = { path = "../tex-ast" }
+
+[lints]
+workspace = true

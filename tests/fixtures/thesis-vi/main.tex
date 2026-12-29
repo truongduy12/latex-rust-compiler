@@ -1,0 +1,39 @@
+\documentclass[12pt,a4paper]{report}
+
+\usepackage{fontspec}
+\usepackage{polyglossia}
+\setdefaultlanguage{vietnamese}
+\setotherlanguage{english}
+
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\definecolor{swissred}{HTML}{E1251B}
+\tikzset{
+  pipeline/.style={draw=black, rectangle, minimum width=2.4cm, minimum height=0.8cm, font=\small}
+}
+\usepackage{hyperref}
+
+\title{Kiến trúc biên dịch LaTeX tăng dần cho luận văn dài}
+\author{Nguyễn Minh Duy}
+\date{2026}
+
+\begin{document}
+
+\maketitle
+\tableofcontents
+
+\include{chapters/ch01_gioi_thieu}
+\include{chapters/ch02_co_so_ly_thuyet}
+\include{chapters/ch03_phuong_phap}
+\include{chapters/ch04_thuc_nghiem}
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}

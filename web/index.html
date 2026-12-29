@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="vi" data-theme="light" data-accent="red">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>lrc — Swiss Minimalist LaTeX Studio</title>
+    <link rel="stylesheet" href="/styles/swiss.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="topbar" role="banner">
+        <div class="topbar-left">
+          <button id="btn-rail" class="icon-btn" title="Toggle Sidebar (Cmd+B)" aria-label="Toggle sidebar">
+            <span class="icon-bars"></span>
+          </button>
+          <span class="brand">lrc</span>
+          <span class="sep"></span>
+          <span id="project-name" class="project-name">thesis-vi</span>
+          <span id="active-file-label" class="active-file">main.tex</span>
+        </div>
+
+        <div class="topbar-center">
+          <div class="segmented" role="group" aria-label="Build mode">
+            <button data-mode="auto" class="seg-btn active">Auto</button>
+            <button data-mode="fast" class="seg-btn">Fast</button>
+            <button data-mode="full" class="seg-btn">Full</button>
+          </div>
+          <button id="btn-build" class="primary-btn" title="Build (Cmd+Enter)">Build</button>
+        </div>
+
+        <div class="topbar-right">
+          <div id="telemetry" class="telemetry" aria-live="polite">
+            <span id="tel-strategy" class="tel-pill">—</span>
+            <span id="tel-time" class="tel-num">0 ms</span>
+            <span class="tel-dot">·</span>
+            <span id="tel-cache" class="tel-num">0% cache</span>
+            <span class="tel-dot">·</span>
+            <span id="tel-offline" class="tel-offline">Offline</span>
+          </div>
+          <span class="sep"></span>
+          <button id="btn-accent" class="accent-btn" title="Switch accent (Swiss Red / Cobalt)" aria-label="Switch accent color">
+            <span class="accent-dot"></span>
+          </button>
+          <button id="btn-theme" class="text-btn" title="Toggle Light / Dark mode">Dark</button>
+          <button id="btn-focus" class="text-btn" title="Focus / Zen Mode (Cmd+Shift+F)">Focus</button>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <aside id="left-rail" class="left-rail" aria-label="Project explorer">
+          <div class="rail-tabs" role="tablist">
+            <button class="rail-tab active" data-tab="files" role="tab">Files</button>
+            <button class="rail-tab" data-tab="outline" role="tab">Outline</button>
+            <button class="rail-tab" data-tab="bib" role="tab">Bib</button>
+          </div>
+          <div id="rail-files" class="rail-panel active"></div>
+          <div id="rail-outline" class="rail-panel"></div>
+          <div id="rail-bib" class="rail-panel">
+            <input id="bib-search" class="rail-search" type="search" placeholder="Tìm trích dẫn, tác giả, năm…" />
+            <div id="bib-list"></div>
+          </div>
+        </aside>
+
+        <section class="split-area">
+          <div id="editor-pane" class="editor-pane">
+            <div class="pane-header">
+              <span class="pane-label">SOURCE</span>
+              <span id="ime-badge" class="ime-badge hidden">IME</span>
+              <span id="editor-cursor" class="pane-meta tabular">Ln 1, Col 1</span>
+            </div>
+            <div id="editor-mount" class="editor-mount"></div>
+          </div>
+
+          <div id="divider" class="split-divider" role="separator" aria-orientation="vertical"></div>
+
+          <div id="preview-pane" class="preview-pane">
+            <div class="pane-header">
+              <span class="pane-label">PREVIEW</span>
+              <div class="preview-controls">
+                <span id="page-indicator" class="pane-meta tabular">0 / 0</span>
+                <button id="btn-zoom-out" class="mini-btn" title="Zoom out">−</button>
+                <span id="zoom-label" class="pane-meta tabular">100%</span>
+                <button id="btn-zoom-in" class="mini-btn" title="Zoom in">+</button>
+                <a id="btn-open-pdf" class="mini-link" href="/api/pdf/0" target="_blank" rel="noopener">PDF ↗</a>
+              </div>
+            </div>
+            <div id="preview-scroll" class="preview-scroll">
+              <div id="preview-mount" class="preview-canvas"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <footer id="diag-drawer" class="diag-drawer collapsed" aria-label="Diagnostics">
+        <div class="diag-bar">
+          <div class="diag-left">
+            <button id="btn-diag-toggle" class="diag-toggle">
+              <span class="pane-label">DIAGNOSTICS</span>
+              <span id="diag-counts" class="diag-counts tabular">0 errors · 0 warnings</span>
+            </button>
+          </div>
+          <div class="diag-filters">
+            <button data-sev="all" class="filter-btn active">All</button>
+            <button data-sev="error" class="filter-btn">Errors</button>
+            <button data-sev="warning" class="filter-btn">Warnings</button>
+            <button id="btn-raw-log" class="filter-btn">Raw Log</button>
+          </div>
+        </div>
+        <div id="diag-body" class="diag-body"></div>
+      </footer>
+    </div>
+
+    <div id="log-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Raw TeX Log">
+      <div class="modal-panel">
+        <div class="modal-header">
+          <span class="pane-label">RAW TEX LOG</span>
+          <button id="btn-close-log" class="text-btn">Close</button>
+        </div>
+        <pre id="raw-log-content" class="raw-log"></pre>
+      </div>
+    </div>
+
+    <script type="module" src="/src/app.js"></script>
+  </body>
+</html>

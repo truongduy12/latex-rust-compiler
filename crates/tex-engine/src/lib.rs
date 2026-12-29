@@ -1,0 +1,1324 @@
+#![forbid(unsafe_code)]
+//! Incremental LaTeX build orchestrator, pluggable [`CompileBackend`] trait,
+//! `MockBackend`, and `SystemTexBackend`.
+
+pub mod pdf;
+
+use std::collections::BTreeMap;
+use std::fmt::{self, Write as _};
+use std::fs;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+use pdf::{PdfLine, PdfPageSpec, build_pdf_document, extract_page_count, stitch_chapter_pages};
+use tex_ast::{IncludeKind, parse_latex};
+use tex_cache::{ArtifactCache, CacheStats};
+use tex_diagnostics::{
+    Diagnostic, Severity, from_missing_citations, from_syntax_issues, parse_tex_log,
+};
+use tex_graph::{BuildPlan, ChapterUnit, ProjectGraph, ProjectSnapshot};
+use tex_slicer::{extract_tikz_jobs, substitute_cached_tikz, synthesize_chapter_document};
+use tex_synctex::{ChapterPageMap, PdfRect, SourceLocation, SyncTexIndex};
+
+/// Capabilities advertised by a [`CompileBackend`].
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackendCapabilities {
+    /// True if backend works completely offline with bundled TeX support files.
+    pub offline_capable: bool,
+    /// True if backend produces real `SyncTeX` coordinates.
+    pub supports_synctex: bool,
+    /// True if backend handles native Unicode/Vietnamese OpenType fonts.
+    pub supports_unicode_fonts: bool,
+    /// True if backend supports standalone `TikZ` compilation.
+    pub supports_tikz_externalization: bool,
+}
+
+/// Compile request passed to a [`CompileBackend`].
+#[derive(Debug, Clone)]
+pub struct CompileRequest {
+    /// Project root directory on disk.
+    pub project_root: PathBuf,
+    /// Virtual root `.tex` source content (may include `\includeonly` and cached `TikZ` substitutions).
+    pub primary_input: String,
+    /// Virtual project-relative source files overridden in memory.
+    pub virtual_files: BTreeMap<PathBuf, String>,
+    /// Prior global `.aux` snapshot bytes, if available.
+    pub seed_aux: Option<Vec<u8>>,
+    /// If true, never perform network fetches for packages or tools.
+    pub offline: bool,
+    /// Maximum multi-pass iterations allowed for `.aux`/`.bbl` convergence.
+    pub max_passes: u8,
+    /// Hint indicating whether this is a chapter slice.
+    pub chapter_hint: Option<String>,
+    /// Original line-indexed source files used for preview & `SyncTeX` generation.
+    pub source_files: BTreeMap<PathBuf, String>,
+    /// Root `.tex` file path relative to project root.
+    pub root_file: PathBuf,
+}
+
+/// Output returned by a [`CompileBackend`] invocation.
+#[derive(Debug, Clone)]
+pub struct CompileOutput {
+    /// Compiled PDF bytes.
+    pub pdf_bytes: Vec<u8>,
+    /// Uncompressed `SyncTeX` v1 text, if emitted.
+    pub synctex_text: Option<String>,
+    /// Produced `.aux` bytes for future chapter-isolated builds.
+    pub aux_bytes: Option<Vec<u8>>,
+    /// Produced `.bbl` bytes, if bibliography ran.
+    pub bbl_bytes: Option<Vec<u8>>,
+    /// Raw TeX/BibTeX console log.
+    pub raw_log: String,
+    /// Number of TeX passes executed.
+    pub passes_run: u8,
+    /// Optional structured page preview blocks for crisp HTML/Canvas rendering.
+    pub page_specs: Vec<PdfPageSpec>,
+    /// Structured UI preview pages (preserves full Vietnamese UTF-8 text).
+    pub preview_pages: Vec<PagePreview>,
+}
+
+/// Errors returned by a [`CompileBackend`].
+#[derive(Debug)]
+pub struct BackendError {
+    /// Concise error description.
+    pub message: String,
+    /// Optional raw TeX log output.
+    pub raw_log: String,
+}
+
+impl fmt::Display for BackendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BackendError {}
+
+/// Pluggable TeX compilation engine abstraction.
+///
+/// Implemented by [`MockBackend`], [`SystemTexBackend`], and the macOS-ready
+/// `tex-backend-tectonic` crate.
+pub trait CompileBackend: Send + Sync {
+    /// Short identifier for telemetry and UI display.
+    fn name(&self) -> &'static str;
+
+    /// Returns static capability metadata.
+    fn capabilities(&self) -> BackendCapabilities;
+
+    /// Compiles a full or chapter-sliced LaTeX document.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if compilation fails fatally without producing output.
+    fn compile(&self, req: &CompileRequest) -> Result<CompileOutput, BackendError>;
+
+    /// Compiles a single standalone `TikZ`/`PGFPlots` document into a cached PDF.
+    ///
+    /// # Errors
+    /// Returns [`BackendError`] if standalone `TikZ` compilation fails.
+    fn compile_tikz(
+        &self,
+        standalone_tex: &str,
+        project_root: &Path,
+        offline: bool,
+    ) -> Result<Vec<u8>, BackendError>;
+}
+
+/// Requested build mode from CLI or UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildMode {
+    /// Automatically choose `NoOp`, `ChapterFast`, or `Full`.
+    Auto,
+    /// Prefer chapter-isolated fast build whenever a prior full build exists.
+    Fast,
+    /// Force a complete rebuild across all chapters.
+    Full,
+}
+
+impl BuildMode {
+    /// Returns the lowercase wire label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Fast => "fast",
+            Self::Full => "full",
+        }
+    }
+}
+
+/// Timing and cache telemetry emitted after every build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildTelemetry {
+    /// Monotonic revision number.
+    pub revision: u64,
+    /// Backend identifier used.
+    pub backend: String,
+    /// Executed strategy (`noop`, `chapter-fast`, `full`).
+    pub strategy: String,
+    /// Reason or target chapter ID.
+    pub detail: String,
+    /// Time spent parsing AST and diffing the project graph.
+    pub parse_ms: u64,
+    /// Time spent compiling/loading `TikZ` cache entries.
+    pub tikz_cache_ms: u64,
+    /// Time spent inside the TeX backend.
+    pub tex_pass_ms: u64,
+    /// Time spent stitching PDF pages.
+    pub stitch_ms: u64,
+    /// Time spent building/merging `SyncTeX`.
+    pub synctex_ms: u64,
+    /// Total end-to-end build time.
+    pub total_ms: u64,
+    /// Number of TeX passes executed (smart pass skipping avoids unnecessary reruns).
+    pub passes_run: u8,
+    /// Total page count of the resulting PDF.
+    pub page_count: usize,
+    /// Content-addressed cache hit/miss breakdown.
+    pub cache: CacheStats,
+    /// True when compiled strictly offline.
+    pub offline: bool,
+}
+
+/// A single positioned block on a preview page (full UTF-8 for Vietnamese typography).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PagePreviewBlock {
+    /// Block kind (`chapter`, `section`, `subsection`, `paragraph`, `equation`, `tikz`, `table`).
+    pub kind: String,
+    /// Full UTF-8 text content.
+    pub text: String,
+    /// Project-relative source file.
+    pub file: PathBuf,
+    /// 1-indexed source line number.
+    pub line: u32,
+    /// Vertical offset in PDF points from top edge.
+    pub y_pt: f64,
+    /// Height in PDF points.
+    pub height_pt: f64,
+    /// True if served from `TikZ` content-addressed cache.
+    pub cached: bool,
+}
+
+/// Structured page model rendered crisp on Retina displays by the Swiss UI.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PagePreview {
+    /// 1-indexed master page number.
+    pub page: u32,
+    /// Running header text.
+    pub header: String,
+    /// Positioned blocks matching `SyncTeX` coordinates.
+    pub blocks: Vec<PagePreviewBlock>,
+}
+
+/// Complete output of a single [`BuildOrchestrator::build`] call.
+#[derive(Debug, Clone)]
+pub struct BuildResult {
+    /// True when no error-level diagnostics were produced.
+    pub success: bool,
+    /// Valid PDF 1.4 bytes of the current master output.
+    pub pdf_bytes: Vec<u8>,
+    /// Uncompressed `SyncTeX` v1 text representing the master PDF.
+    pub synctex_text: String,
+    /// Structured page previews for zero-flash Swiss paper display.
+    pub preview_pages: Vec<PagePreview>,
+    /// Parsed structured diagnostics (errors, warnings, info hints).
+    pub diagnostics: Vec<Diagnostic>,
+    /// Combined raw log text.
+    pub raw_log: String,
+    /// Detailed timing and cache telemetry.
+    pub telemetry: BuildTelemetry,
+}
+
+/// Deterministic, zero-dependency backend used for offline dev, tests, and UI previews
+/// when Tectonic/TeX Live is not yet linked or installed.
+#[derive(Debug, Default)]
+pub struct MockBackend;
+
+impl MockBackend {
+    /// Creates a new [`MockBackend`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl CompileBackend for MockBackend {
+    fn name(&self) -> &'static str {
+        "mock-pure-rust"
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            offline_capable: true,
+            supports_synctex: true,
+            supports_unicode_fonts: true,
+            supports_tikz_externalization: true,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn compile(&self, req: &CompileRequest) -> Result<CompileOutput, BackendError> {
+        let mut raw_log = String::from("This is lrc mock-pure-rust engine (offline, zero-dep)\n");
+        let mut page_specs = Vec::new();
+        let mut preview_pages = Vec::new();
+        let mut sync_items = Vec::new();
+
+        let root_ast = parse_latex(&req.primary_input);
+        let mut target_files: Vec<(PathBuf, String)> = Vec::new();
+
+        if let Some(ref hint) = req.chapter_hint {
+            let candidate = PathBuf::from(hint).with_extension("tex");
+            let alt = PathBuf::from(hint);
+            if let Some(src) = req
+                .virtual_files
+                .get(&candidate)
+                .or_else(|| req.source_files.get(&candidate))
+                .or_else(|| req.virtual_files.get(&alt))
+                .or_else(|| req.source_files.get(&alt))
+            {
+                let path = if req.source_files.contains_key(&candidate)
+                    || req.virtual_files.contains_key(&candidate)
+                {
+                    candidate
+                } else {
+                    alt
+                };
+                target_files.push((path, src.clone()));
+            }
+        } else {
+            for dir in &root_ast.includes {
+                if matches!(dir.kind, IncludeKind::Include | IncludeKind::Input) {
+                    for target in &dir.targets {
+                        let p = PathBuf::from(target);
+                        let with_ext = if p.extension().is_none() {
+                            p.with_extension("tex")
+                        } else {
+                            p
+                        };
+                        if let Some(src) = req
+                            .virtual_files
+                            .get(&with_ext)
+                            .or_else(|| req.source_files.get(&with_ext))
+                        {
+                            target_files.push((with_ext, src.clone()));
+                        }
+                    }
+                }
+            }
+            if target_files.is_empty() {
+                target_files.push((req.root_file.clone(), req.primary_input.clone()));
+            }
+        }
+
+        let mut page_num: u32 = 1;
+        for (rel_path, src) in &target_files {
+            let _ = writeln!(raw_log, "(./{}", rel_path.display());
+            let blocks = extract_preview_blocks(rel_path, src, &mut raw_log);
+            let header = blocks
+                .iter()
+                .find(|b| b.kind == "chapter")
+                .map_or_else(|| rel_path.display().to_string(), |b| b.text.clone());
+
+            let mut pdf_lines = Vec::new();
+            let mut cursor_y_top = 72.0_f64;
+            let mut current_page_blocks = Vec::new();
+
+            for mut block in blocks {
+                if cursor_y_top + block.height_pt > 780.0 && !current_page_blocks.is_empty() {
+                    page_specs.push(PdfPageSpec {
+                        page_number: page_num,
+                        header: header.clone(),
+                        lines: std::mem::take(&mut pdf_lines),
+                    });
+                    preview_pages.push(PagePreview {
+                        page: page_num,
+                        header: header.clone(),
+                        blocks: std::mem::take(&mut current_page_blocks),
+                    });
+                    page_num += 1;
+                    cursor_y_top = 72.0;
+                }
+
+                block.y_pt = cursor_y_top;
+                let size_pt = match block.kind.as_str() {
+                    "chapter" => 16,
+                    "section" => 13,
+                    "subsection" => 11,
+                    _ => 10,
+                };
+                let bold = matches!(block.kind.as_str(), "chapter" | "section" | "subsection");
+                let y_pdf = clamp_y_bottom(cursor_y_top);
+                let truncated = truncate_chars(&block.text, 82);
+                pdf_lines.push(PdfLine {
+                    text: truncated,
+                    size_pt,
+                    x_pt: 56,
+                    y_pt: y_pdf,
+                    bold,
+                });
+
+                sync_items.push((
+                    rel_path.clone(),
+                    block.line,
+                    1,
+                    PdfRect {
+                        page: page_num,
+                        x_pt: 56.0,
+                        y_pt: cursor_y_top,
+                        width_pt: 483.0,
+                        height_pt: block.height_pt,
+                    },
+                ));
+
+                cursor_y_top += block.height_pt + 8.0;
+                current_page_blocks.push(block);
+            }
+
+            page_specs.push(PdfPageSpec {
+                page_number: page_num,
+                header: header.clone(),
+                lines: pdf_lines,
+            });
+            preview_pages.push(PagePreview {
+                page: page_num,
+                header,
+                blocks: current_page_blocks,
+            });
+            page_num += 1;
+            raw_log.push_str(")\n");
+        }
+
+        let pdf_bytes = build_pdf_document(&page_specs);
+        let synctex_text = Some(SyncTexIndex::from_records(sync_items).to_synctex_text());
+
+        // Smart pass convergence: reuse seed_aux hash to simulate 1 pass when stable.
+        let aux_content = build_aux_summary(&target_files);
+        let passes_run = match req.seed_aux.as_deref() {
+            Some(prev) if prev == aux_content.as_bytes() => 1,
+            _ if req.max_passes > 1 => 2,
+            _ => 1,
+        };
+
+        Ok(CompileOutput {
+            pdf_bytes,
+            synctex_text,
+            aux_bytes: Some(aux_content.into_bytes()),
+            bbl_bytes: None,
+            raw_log,
+            passes_run,
+            page_specs,
+            preview_pages,
+        })
+    }
+
+    fn compile_tikz(
+        &self,
+        standalone_tex: &str,
+        _project_root: &Path,
+        _offline: bool,
+    ) -> Result<Vec<u8>, BackendError> {
+        let preview = standalone_tex.lines().take(4).collect::<Vec<_>>().join(" ");
+        let spec = PdfPageSpec {
+            page_number: 1,
+            header: "Cached TikZ/PGFPlots Graphic".to_string(),
+            lines: vec![PdfLine {
+                text: truncate_chars(&preview, 80),
+                size_pt: 10,
+                x_pt: 56,
+                y_pt: 740,
+                bold: false,
+            }],
+        };
+        Ok(build_pdf_document(&[spec]))
+    }
+}
+
+/// Optional backend invoking a locally installed `tectonic` or `xelatex` executable.
+#[derive(Debug, Clone)]
+pub struct SystemTexBackend {
+    kind: SystemTexKind,
+    executable: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SystemTexKind {
+    Tectonic,
+    XeLaTeX,
+}
+
+impl SystemTexBackend {
+    /// Probes `$PATH` for `tectonic` first, then `xelatex`.
+    #[must_use]
+    pub fn detect() -> Option<Self> {
+        for (name, kind) in [
+            ("tectonic", SystemTexKind::Tectonic),
+            ("xelatex", SystemTexKind::XeLaTeX),
+        ] {
+            if let Some(path) = find_in_path(name) {
+                return Some(Self {
+                    kind,
+                    executable: path,
+                });
+            }
+        }
+        None
+    }
+}
+
+impl CompileBackend for SystemTexBackend {
+    fn name(&self) -> &'static str {
+        match self.kind {
+            SystemTexKind::Tectonic => "system-tectonic",
+            SystemTexKind::XeLaTeX => "system-xelatex",
+        }
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            offline_capable: matches!(self.kind, SystemTexKind::XeLaTeX),
+            supports_synctex: true,
+            supports_unicode_fonts: true,
+            supports_tikz_externalization: true,
+        }
+    }
+
+    fn compile(&self, req: &CompileRequest) -> Result<CompileOutput, BackendError> {
+        let out_dir = req.project_root.join(".lrc-cache").join("system-out");
+        let _ = fs::create_dir_all(&out_dir);
+        let input_path = out_dir.join("lrc_driver.tex");
+        fs::write(&input_path, &req.primary_input).map_err(|err| BackendError {
+            message: format!("failed to write temporary driver file: {err}"),
+            raw_log: String::new(),
+        })?;
+
+        let mut cmd = Command::new(&self.executable);
+        cmd.current_dir(&req.project_root);
+        match self.kind {
+            SystemTexKind::Tectonic => {
+                cmd.arg("-X")
+                    .arg("compile")
+                    .arg("--synctex")
+                    .arg("--outdir")
+                    .arg(&out_dir);
+                if req.offline {
+                    cmd.arg("--only-cached");
+                }
+                cmd.arg(&input_path);
+            }
+            SystemTexKind::XeLaTeX => {
+                cmd.arg("-interaction=nonstopmode")
+                    .arg("-synctex=1")
+                    .arg(format!("-output-directory={}", out_dir.display()))
+                    .arg(&input_path);
+            }
+        }
+
+        let output = cmd.output().map_err(|err| BackendError {
+            message: format!("failed to run `{}`: {err}", self.executable.display()),
+            raw_log: String::new(),
+        })?;
+        let raw_log = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let pdf_path = out_dir.join("lrc_driver.pdf");
+        if !output.status.success() || !pdf_path.is_file() {
+            return Err(BackendError {
+                message: format!("{} exited with status {}", self.name(), output.status),
+                raw_log,
+            });
+        }
+        let pdf_bytes = fs::read(&pdf_path).map_err(|err| BackendError {
+            message: format!("failed to read compiled PDF: {err}"),
+            raw_log: raw_log.clone(),
+        })?;
+        let aux_bytes = fs::read(out_dir.join("lrc_driver.aux")).ok();
+
+        Ok(CompileOutput {
+            pdf_bytes,
+            synctex_text: None,
+            aux_bytes,
+            bbl_bytes: None,
+            raw_log,
+            passes_run: 1,
+            page_specs: Vec::new(),
+            preview_pages: Vec::new(),
+        })
+    }
+
+    fn compile_tikz(
+        &self,
+        standalone_tex: &str,
+        project_root: &Path,
+        offline: bool,
+    ) -> Result<Vec<u8>, BackendError> {
+        let req = CompileRequest {
+            project_root: project_root.to_path_buf(),
+            primary_input: standalone_tex.to_string(),
+            virtual_files: BTreeMap::new(),
+            seed_aux: None,
+            offline,
+            max_passes: 1,
+            chapter_hint: None,
+            source_files: BTreeMap::new(),
+            root_file: PathBuf::from("tikz.tex"),
+        };
+        Ok(self.compile(&req)?.pdf_bytes)
+    }
+}
+
+/// Stateful incremental orchestrator coordinating AST parsing, caching, slicing,
+/// pass convergence, PDF stitching, diagnostics, and bidirectional `SyncTeX`.
+pub struct BuildOrchestrator {
+    root_dir: PathBuf,
+    cache: ArtifactCache,
+    backend: Box<dyn CompileBackend>,
+    offline: bool,
+    revision: u64,
+    last_snapshot: Option<ProjectSnapshot>,
+    master_pdf: Vec<u8>,
+    master_pages: Vec<PdfPageSpec>,
+    master_preview: Vec<PagePreview>,
+    chapter_page_ranges: BTreeMap<String, Range<usize>>,
+    synctex: SyncTexIndex,
+    last_result: Option<BuildResult>,
+}
+
+impl BuildOrchestrator {
+    /// Creates a new [`BuildOrchestrator`] for `root_dir`.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if `.lrc-cache/` cannot be initialized.
+    pub fn new(
+        root_dir: impl Into<PathBuf>,
+        backend: Box<dyn CompileBackend>,
+        offline: bool,
+    ) -> std::io::Result<Self> {
+        let root_dir = root_dir.into();
+        let cache = ArtifactCache::open(&root_dir)?;
+        Ok(Self {
+            root_dir,
+            cache,
+            backend,
+            offline,
+            revision: 0,
+            last_snapshot: None,
+            master_pdf: Vec::new(),
+            master_pages: Vec::new(),
+            master_preview: Vec::new(),
+            chapter_page_ranges: BTreeMap::new(),
+            synctex: SyncTexIndex::default(),
+            last_result: None,
+        })
+    }
+
+    /// Returns the name of the active compile backend.
+    #[must_use]
+    pub fn backend_name(&self) -> &'static str {
+        self.backend.name()
+    }
+
+    /// Returns whether strict offline mode is active.
+    #[must_use]
+    pub const fn is_offline(&self) -> bool {
+        self.offline
+    }
+
+    /// Returns the most recent compiled PDF bytes, if any.
+    #[must_use]
+    pub fn latest_pdf(&self) -> &[u8] {
+        &self.master_pdf
+    }
+
+    /// Returns the current `SyncTeX` index.
+    #[must_use]
+    pub const fn synctex(&self) -> &SyncTexIndex {
+        &self.synctex
+    }
+
+    /// Performs forward search `(file, line) -> Vec<PdfRect>`.
+    #[must_use]
+    pub fn forward_search(&self, file: &Path, line: u32) -> Vec<PdfRect> {
+        self.synctex.forward_search(file, line)
+    }
+
+    /// Performs inverse search `(page, x_pt, y_pt) -> Option<SourceLocation>`.
+    #[must_use]
+    pub fn inverse_search(&self, page: u32, x_pt: f64, y_pt: f64) -> Option<SourceLocation> {
+        self.synctex.inverse_search(page, x_pt, y_pt)
+    }
+
+    /// Scans the project and executes an incremental build.
+    ///
+    /// # Errors
+    /// Returns a descriptive error string if project scanning or compilation fails fatally.
+    #[allow(clippy::too_many_lines)]
+    pub fn build(
+        &mut self,
+        mode: BuildMode,
+        overrides: &BTreeMap<PathBuf, String>,
+    ) -> Result<BuildResult, String> {
+        let total_start = Instant::now();
+
+        let parse_start = Instant::now();
+        let graph = ProjectGraph::scan(&self.root_dir, overrides).map_err(|e| e.to_string())?;
+        let parse_ms = elapsed_ms(parse_start);
+
+        let force_full = mode == BuildMode::Full || self.last_snapshot.is_none();
+        let plan = graph.plan_build(self.last_snapshot.as_ref(), force_full);
+
+        let mut diagnostics = collect_static_diagnostics(&graph);
+
+        if matches!(plan, BuildPlan::NoOp)
+            && let Some(prev) = self.last_result.as_ref()
+        {
+            self.revision += 1;
+            let mut cache_stats = prev.telemetry.cache;
+            cache_stats.aux_hits = cache_stats.aux_hits.saturating_add(1);
+            let telemetry = BuildTelemetry {
+                revision: self.revision,
+                backend: self.backend.name().to_string(),
+                strategy: "noop".to_string(),
+                detail: "no source changes detected".to_string(),
+                parse_ms,
+                tikz_cache_ms: 0,
+                tex_pass_ms: 0,
+                stitch_ms: 0,
+                synctex_ms: 0,
+                total_ms: elapsed_ms(total_start),
+                passes_run: 0,
+                page_count: prev.telemetry.page_count,
+                cache: cache_stats,
+                offline: self.offline,
+            };
+            let res = BuildResult {
+                success: prev.success,
+                pdf_bytes: prev.pdf_bytes.clone(),
+                synctex_text: prev.synctex_text.clone(),
+                preview_pages: prev.preview_pages.clone(),
+                diagnostics,
+                raw_log: "No-op build: project unchanged.\n".to_string(),
+                telemetry,
+            };
+            self.last_result = Some(res.clone());
+            return Ok(res);
+        }
+
+        // Step 1: Content-addressed TikZ/PGFPlots caching & virtual buffer substitution.
+        let tikz_start = Instant::now();
+        let (virtual_files, mut cache_stats) = self.prepare_tikz_cache(&graph, &mut diagnostics);
+        let tikz_cache_ms = elapsed_ms(tikz_start);
+
+        let root_src = virtual_files
+            .get(&graph.root_file)
+            .cloned()
+            .or_else(|| graph.files.get(&graph.root_file).map(|n| n.content.clone()))
+            .unwrap_or_default();
+        let root_ast = graph.files.get(&graph.root_file).map(|n| &n.ast);
+
+        let (strategy, detail, chapter_target, primary_input) = match (&plan, mode) {
+            (BuildPlan::ChapterFast { chapter_id, .. }, BuildMode::Auto | BuildMode::Fast) => {
+                let unit = graph.chapters.iter().find(|c| &c.id == chapter_id);
+                if let (Some(unit), Some(ast)) = (unit, root_ast) {
+                    let body = virtual_files
+                        .get(&unit.rel_path)
+                        .or_else(|| graph.files.get(&unit.rel_path).map(|n| &n.content))
+                        .map(String::as_str);
+                    let virtual_root = synthesize_chapter_document(
+                        &root_src,
+                        ast,
+                        &unit.id,
+                        unit.is_include,
+                        body,
+                    )
+                    .unwrap_or_else(|_| root_src.clone());
+                    (
+                        "chapter-fast",
+                        unit.id.clone(),
+                        Some(unit.clone()),
+                        virtual_root,
+                    )
+                } else {
+                    ("full", "fallback full build".to_string(), None, root_src)
+                }
+            }
+            (BuildPlan::Full { reason, .. }, _) => ("full", reason.clone(), None, root_src),
+            _ => ("full", "full rebuild".to_string(), None, root_src),
+        };
+
+        // Step 2: Reuse global `.aux` snapshot to preserve cross-chapter counters/refs.
+        let seed_aux = self.cache.load_aux_snapshot("main.aux");
+        if seed_aux.is_some() {
+            cache_stats.aux_hits = cache_stats.aux_hits.saturating_add(1);
+        }
+
+        let source_files: BTreeMap<PathBuf, String> = graph
+            .files
+            .iter()
+            .map(|(p, n)| (p.clone(), n.content.clone()))
+            .collect();
+
+        let req = CompileRequest {
+            project_root: self.root_dir.clone(),
+            primary_input,
+            virtual_files,
+            seed_aux,
+            offline: self.offline,
+            max_passes: 3,
+            chapter_hint: chapter_target.as_ref().map(|u| u.id.clone()),
+            source_files,
+            root_file: graph.root_file.clone(),
+        };
+
+        // Step 3: Run backend.
+        let tex_start = Instant::now();
+        let output = self.backend.compile(&req).map_err(|err| err.to_string())?;
+        let tex_pass_ms = elapsed_ms(tex_start);
+
+        if let Some(aux) = output.aux_bytes.as_deref() {
+            let _ = self.cache.save_aux_snapshot("main.aux", aux);
+        }
+
+        diagnostics.extend(parse_tex_log(&output.raw_log, &graph.root_file));
+
+        // Step 4: Stitch chapter slice or replace master PDF.
+        let stitch_start = Instant::now();
+        let synctex_slice = output
+            .synctex_text
+            .as_deref()
+            .map(SyncTexIndex::parse)
+            .unwrap_or_default();
+
+        let page_count = if let Some(unit) = chapter_target.as_ref()
+            && !output.page_specs.is_empty()
+            && let Some(old_range) = self.chapter_page_ranges.get(&unit.id).cloned()
+        {
+            cache_stats.chapter_misses = cache_stats.chapter_misses.saturating_add(1);
+            let other_chapters = u32::try_from(graph.chapters.len().saturating_sub(1)).unwrap_or(0);
+            cache_stats.chapter_hits = cache_stats.chapter_hits.saturating_add(other_chapters);
+            cache_stats.saved_ms_estimate = cache_stats
+                .saved_ms_estimate
+                .saturating_add(u64::from(other_chapters) * 240);
+
+            let (stitched_specs, stitched_pdf) =
+                stitch_chapter_pages(&self.master_pages, old_range.clone(), &output.page_specs);
+            let new_len = output.page_specs.len();
+            let old_len = old_range.end.saturating_sub(old_range.start);
+            let delta =
+                isize::try_from(new_len).unwrap_or(0) - isize::try_from(old_len).unwrap_or(0);
+
+            // Merge preview pages with updated page numbers.
+            let mut merged_preview =
+                Vec::with_capacity(self.master_preview.len().saturating_sub(old_len) + new_len);
+            let start = old_range.start.min(self.master_preview.len());
+            let end = old_range.end.min(self.master_preview.len()).max(start);
+            merged_preview.extend_from_slice(&self.master_preview[..start]);
+            merged_preview.extend_from_slice(&output.preview_pages);
+            merged_preview.extend_from_slice(&self.master_preview[end..]);
+            for (idx, p) in merged_preview.iter_mut().enumerate() {
+                p.page = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+            }
+
+            // Update chapter page range table.
+            for (cid, range) in &mut self.chapter_page_ranges {
+                if cid == &unit.id {
+                    *range = start..(start + new_len);
+                } else if range.start >= end {
+                    let ns = shift_index(range.start, delta);
+                    let ne = shift_index(range.end, delta);
+                    *range = ns..ne;
+                }
+            }
+
+            let start_page_1 = u32::try_from(start + 1).unwrap_or(1);
+            let new_pages_u32 = u32::try_from(new_len).unwrap_or(1);
+            self.synctex.merge_chapter_slice(
+                &synctex_slice,
+                &ChapterPageMap::contiguous(start_page_1, new_pages_u32),
+            );
+
+            self.master_pages = stitched_specs;
+            self.master_preview = merged_preview;
+            self.master_pdf = stitched_pdf;
+            self.master_pages.len()
+        } else {
+            self.master_pdf.clone_from(&output.pdf_bytes);
+            self.master_pages.clone_from(&output.page_specs);
+            self.master_preview.clone_from(&output.preview_pages);
+            self.chapter_page_ranges =
+                compute_chapter_ranges(&graph.chapters, &self.master_preview);
+            self.synctex = synctex_slice;
+            extract_page_count(&self.master_pdf).unwrap_or(self.master_preview.len().max(1))
+        };
+        let stitch_ms = elapsed_ms(stitch_start);
+
+        let synctex_start = Instant::now();
+        let synctex_text = self.synctex.to_synctex_text();
+        let synctex_ms = elapsed_ms(synctex_start);
+
+        let _ = self.cache.save_master_pdf(&self.master_pdf);
+        self.last_snapshot = Some(graph.snapshot);
+        self.revision += 1;
+
+        let success = !diagnostics.iter().any(|d| d.severity == Severity::Error);
+        let telemetry = BuildTelemetry {
+            revision: self.revision,
+            backend: self.backend.name().to_string(),
+            strategy: strategy.to_string(),
+            detail,
+            parse_ms,
+            tikz_cache_ms,
+            tex_pass_ms,
+            stitch_ms,
+            synctex_ms,
+            total_ms: elapsed_ms(total_start),
+            passes_run: output.passes_run,
+            page_count,
+            cache: cache_stats,
+            offline: self.offline,
+        };
+
+        let result = BuildResult {
+            success,
+            pdf_bytes: self.master_pdf.clone(),
+            synctex_text,
+            preview_pages: self.master_preview.clone(),
+            diagnostics,
+            raw_log: output.raw_log,
+            telemetry,
+        };
+        self.last_result = Some(result.clone());
+        Ok(result)
+    }
+
+    fn prepare_tikz_cache(
+        &self,
+        graph: &ProjectGraph,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> (BTreeMap<PathBuf, String>, CacheStats) {
+        let mut virtual_files = BTreeMap::new();
+        let mut stats = CacheStats::default();
+        let tikz_preamble = graph
+            .files
+            .get(&graph.root_file)
+            .map_or(&[][..], |n| n.ast.tikz_preamble.as_slice());
+
+        for (rel_path, node) in &graph.files {
+            let jobs = extract_tikz_jobs(&node.ast, rel_path, tikz_preamble);
+            let mut replacements = Vec::new();
+            for job in jobs {
+                if let Some(cached_pdf) = self.cache.get_tikz_pdf(&job.hash) {
+                    stats.tikz_hits = stats.tikz_hits.saturating_add(1);
+                    stats.saved_ms_estimate = stats.saved_ms_estimate.saturating_add(850);
+                    replacements.push((job.span, cached_pdf));
+                } else {
+                    stats.tikz_misses = stats.tikz_misses.saturating_add(1);
+                    match self.backend.compile_tikz(
+                        &job.standalone_tex,
+                        &self.root_dir,
+                        self.offline,
+                    ) {
+                        Ok(pdf_bytes) => {
+                            if let Ok(path) = self.cache.put_tikz_pdf(&job.hash, &pdf_bytes) {
+                                replacements.push((job.span, path));
+                            }
+                        }
+                        Err(err) => {
+                            diagnostics.push(Diagnostic {
+                                severity: Severity::Error,
+                                file: rel_path.clone(),
+                                line: Some(job.span.line),
+                                column: Some(job.span.column),
+                                code: Some("tikz-cache".to_string()),
+                                message: format!("TikZ externalization failed: {}", err.message),
+                                hint: Some(
+                                    "Add `[remember picture]` or inspect the TikZ preamble dependencies."
+                                        .to_string(),
+                                ),
+                                raw_excerpt: err.raw_log,
+                            });
+                        }
+                    }
+                }
+            }
+            if !replacements.is_empty() {
+                virtual_files.insert(
+                    rel_path.clone(),
+                    substitute_cached_tikz(&node.content, &replacements),
+                );
+            }
+        }
+        (virtual_files, stats)
+    }
+}
+
+fn collect_static_diagnostics(graph: &ProjectGraph) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    for (rel_path, node) in &graph.files {
+        diags.extend(from_syntax_issues(rel_path, &node.ast.syntax_issues));
+    }
+    for cycle in &graph.cycles {
+        diags.push(Diagnostic {
+            severity: Severity::Error,
+            file: graph.root_file.clone(),
+            line: None,
+            column: None,
+            code: Some("include-cycle".to_string()),
+            message: cycle.clone(),
+            hint: Some("Break the circular \\input / \\include dependency.".to_string()),
+            raw_excerpt: cycle.clone(),
+        });
+    }
+    let missing = graph.missing_citations();
+    diags.extend(from_missing_citations(&graph.root_file, &missing));
+    diags
+}
+
+#[allow(clippy::too_many_lines)]
+fn extract_preview_blocks(
+    rel_path: &Path,
+    src: &str,
+    raw_log: &mut String,
+) -> Vec<PagePreviewBlock> {
+    let mut blocks = Vec::new();
+    let mut in_tikz = false;
+    let mut in_table = false;
+    let mut in_math = false;
+
+    for (idx, raw_line) in src.lines().enumerate() {
+        let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('%') {
+            continue;
+        }
+        if trimmed.contains("\\unknowncmd") {
+            let _ = writeln!(
+                raw_log,
+                "! Undefined control sequence.\nl.{line_no} {trimmed}"
+            );
+        }
+
+        if trimmed.starts_with("\\begin{tikzpicture}") || trimmed.starts_with("\\begin{pgfpicture}")
+        {
+            in_tikz = true;
+            let cached = trimmed.contains(".lrc-cache");
+            blocks.push(PagePreviewBlock {
+                kind: "tikz".to_string(),
+                text: "TikZ / PGFPlots Vector Figure".to_string(),
+                file: rel_path.to_path_buf(),
+                line: line_no,
+                y_pt: 0.0,
+                height_pt: 92.0,
+                cached,
+            });
+            continue;
+        }
+        if trimmed.starts_with("\\end{tikzpicture}") || trimmed.starts_with("\\end{pgfpicture}") {
+            in_tikz = false;
+            continue;
+        }
+        if in_tikz {
+            continue;
+        }
+
+        if trimmed.starts_with("\\includegraphics") && trimmed.contains(".lrc-cache/tikz") {
+            blocks.push(PagePreviewBlock {
+                kind: "tikz".to_string(),
+                text: "TikZ / PGFPlots Vector Figure (cached)".to_string(),
+                file: rel_path.to_path_buf(),
+                line: line_no,
+                y_pt: 0.0,
+                height_pt: 92.0,
+                cached: true,
+            });
+            continue;
+        }
+
+        if trimmed.starts_with("\\begin{tabular}") {
+            in_table = true;
+            blocks.push(PagePreviewBlock {
+                kind: "table".to_string(),
+                text: "Table Environment".to_string(),
+                file: rel_path.to_path_buf(),
+                line: line_no,
+                y_pt: 0.0,
+                height_pt: 68.0,
+                cached: false,
+            });
+            continue;
+        }
+        if trimmed.starts_with("\\end{tabular}") {
+            in_table = false;
+            continue;
+        }
+        if in_table {
+            continue;
+        }
+
+        if trimmed.starts_with("\\begin{equation}") || trimmed == "\\[" {
+            in_math = true;
+            continue;
+        }
+        if trimmed.starts_with("\\end{equation}") || trimmed == "\\]" {
+            in_math = false;
+            continue;
+        }
+        if in_math {
+            if !trimmed.starts_with("\\label") {
+                blocks.push(PagePreviewBlock {
+                    kind: "equation".to_string(),
+                    text: trimmed.to_string(),
+                    file: rel_path.to_path_buf(),
+                    line: line_no,
+                    y_pt: 0.0,
+                    height_pt: 32.0,
+                    cached: false,
+                });
+            }
+            continue;
+        }
+
+        if let Some(title) = extract_brace_command(trimmed, "\\chapter") {
+            blocks.push(PagePreviewBlock {
+                kind: "chapter".to_string(),
+                text: title,
+                file: rel_path.to_path_buf(),
+                line: line_no,
+                y_pt: 0.0,
+                height_pt: 34.0,
+                cached: false,
+            });
+        } else if let Some(title) = extract_brace_command(trimmed, "\\section") {
+            blocks.push(PagePreviewBlock {
+                kind: "section".to_string(),
+                text: title,
+                file: rel_path.to_path_buf(),
+                line: line_no,
+                y_pt: 0.0,
+                height_pt: 24.0,
+                cached: false,
+            });
+        } else if let Some(title) = extract_brace_command(trimmed, "\\subsection") {
+            blocks.push(PagePreviewBlock {
+                kind: "subsection".to_string(),
+                text: title,
+                file: rel_path.to_path_buf(),
+                line: line_no,
+                y_pt: 0.0,
+                height_pt: 20.0,
+                cached: false,
+            });
+        } else if !trimmed.starts_with('\\') {
+            blocks.push(PagePreviewBlock {
+                kind: "paragraph".to_string(),
+                text: strip_simple_latex(trimmed),
+                file: rel_path.to_path_buf(),
+                line: line_no,
+                y_pt: 0.0,
+                height_pt: estimate_paragraph_height(trimmed),
+                cached: false,
+            });
+        }
+    }
+    blocks
+}
+
+fn extract_brace_command(line: &str, prefix: &str) -> Option<String> {
+    let rest = line.strip_prefix(prefix)?;
+    let rest = rest.strip_prefix('*').unwrap_or(rest).trim_start();
+    let inner = rest.strip_prefix('{')?;
+    let end = inner.rfind('}')?;
+    Some(inner[..end].trim().to_string())
+}
+
+fn strip_simple_latex(input: &str) -> String {
+    input
+        .replace("\\texttt{", "")
+        .replace("\\textit{", "")
+        .replace("\\textbf{", "")
+        .replace("\\textbackslash ", "\\")
+        .replace('~', " ")
+        .replace(['}', '{'], "")
+}
+
+fn estimate_paragraph_height(text: &str) -> f64 {
+    let chars = text.chars().count();
+    let lines = (chars / 82).max(1) + 1;
+    #[allow(clippy::cast_precision_loss)]
+    let out = (lines as f64) * 14.5;
+    out
+}
+
+fn clamp_y_bottom(y_top: f64) -> u32 {
+    let bottom = (842.0 - y_top - 14.0).clamp(40.0, 790.0);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let out = bottom as u32;
+    out
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in text.chars().enumerate() {
+        if idx >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn build_aux_summary(targets: &[(PathBuf, String)]) -> String {
+    let mut aux = String::new();
+    for (path, src) in targets {
+        let ast = parse_latex(src);
+        for label in &ast.labels {
+            let _ = writeln!(aux, "\\newlabel{{{}}}{{{}}}", label.key, path.display());
+        }
+    }
+    aux
+}
+
+fn compute_chapter_ranges(
+    chapters: &[ChapterUnit],
+    preview_pages: &[PagePreview],
+) -> BTreeMap<String, Range<usize>> {
+    let mut ranges = BTreeMap::new();
+    for unit in chapters {
+        let mut first = None;
+        let mut last = None;
+        for (idx, page) in preview_pages.iter().enumerate() {
+            let belongs = page.blocks.iter().any(|b| b.file == unit.rel_path);
+            if belongs {
+                if first.is_none() {
+                    first = Some(idx);
+                }
+                last = Some(idx + 1);
+            }
+        }
+        if let (Some(s), Some(e)) = (first, last) {
+            ranges.insert(unit.id.clone(), s..e);
+        }
+    }
+    ranges
+}
+
+fn shift_index(val: usize, delta: isize) -> usize {
+    if delta >= 0 {
+        val.saturating_add(delta.unsigned_abs())
+    } else {
+        val.saturating_sub(delta.unsigned_abs())
+    }
+}
+
+fn elapsed_ms(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn find_in_path(binary: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn copy_fixture(dest: &Path) {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("tests")
+            .join("fixtures")
+            .join("thesis-vi");
+        let _ = fs::remove_dir_all(dest);
+        let _ = fs::create_dir_all(dest.join("chapters"));
+        for rel in [
+            "main.tex",
+            "references.bib",
+            "chapters/ch01_gioi_thieu.tex",
+            "chapters/ch02_co_so_ly_thuyet.tex",
+            "chapters/ch03_phuong_phap.tex",
+            "chapters/ch04_thuc_nghiem.tex",
+        ] {
+            let _ = fs::copy(src.join(rel), dest.join(rel));
+        }
+    }
+
+    #[test]
+    fn incremental_pipeline_caches_tikz_slices_chapter_and_maps_synctex() {
+        let tmp = std::env::temp_dir().join(format!("lrc_engine_test_{}", std::process::id()));
+        copy_fixture(&tmp);
+
+        let orch = BuildOrchestrator::new(&tmp, Box::new(MockBackend::new()), true);
+        assert!(orch.is_ok());
+        let Ok(mut orch) = orch else { return };
+
+        // 1. Cold full build
+        let cold = orch.build(BuildMode::Auto, &BTreeMap::new());
+        assert!(cold.is_ok(), "cold build failed: {cold:?}");
+        let Ok(cold) = cold else { return };
+        assert!(cold.success);
+        assert_eq!(cold.telemetry.strategy, "full");
+        assert!(cold.pdf_bytes.starts_with(b"%PDF-1.4\n"));
+        assert!(cold.pdf_bytes.ends_with(b"%%EOF\n"));
+        assert_eq!(cold.telemetry.cache.tikz_misses, 2);
+        assert_eq!(cold.telemetry.cache.tikz_hits, 0);
+
+        // 2. Warm NoOp build
+        let noop = orch.build(BuildMode::Auto, &BTreeMap::new());
+        assert!(noop.is_ok());
+        if let Ok(noop) = noop {
+            assert_eq!(noop.telemetry.strategy, "noop");
+            assert_eq!(noop.telemetry.passes_run, 0);
+        }
+
+        // 3. Edit single chapter -> ChapterFast + 100% TikZ cache hit
+        let ch4 = PathBuf::from("chapters/ch04_thuc_nghiem.tex");
+        let orig = fs::read_to_string(tmp.join(&ch4)).unwrap_or_default();
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            ch4.clone(),
+            format!("{orig}\nĐoạn văn bổ sung kiểm tra biên dịch tăng dần.\n"),
+        );
+        let fast = orch.build(BuildMode::Auto, &overrides);
+        assert!(fast.is_ok(), "fast build failed: {fast:?}");
+        let Ok(fast) = fast else { return };
+        assert!(fast.success);
+        assert_eq!(fast.telemetry.strategy, "chapter-fast");
+        assert_eq!(fast.telemetry.cache.tikz_hits, 2);
+        assert_eq!(fast.telemetry.cache.tikz_misses, 0);
+
+        // SyncTeX forward + inverse still resolves edited chapter
+        let fwd = orch.forward_search(&ch4, 1);
+        assert_ne!(fwd, []);
+        let inv = orch.inverse_search(fwd[0].page, fwd[0].x_pt + 10.0, fwd[0].y_pt + 4.0);
+        assert_eq!(inv.map(|loc| loc.file), Some(ch4.clone()));
+
+        // 4. Deliberate TeX error produces structured Diagnostic
+        overrides.insert(ch4, format!("{orig}\n\\unknowncmd{{boom}}\n"));
+        let err_build = orch.build(BuildMode::Auto, &overrides);
+        assert!(err_build.is_ok());
+        if let Ok(err_build) = err_build {
+            assert!(!err_build.success);
+            assert!(
+                err_build
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.severity == Severity::Error
+                        && d.message.contains("Undefined control sequence"))
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

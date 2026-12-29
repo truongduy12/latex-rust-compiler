@@ -1,0 +1,10 @@
+[package]
+name = "tex-bib"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust BibTeX/BibLaTeX parser, search index, and citation checker for lrc"
+
+[lints]
+workspace = true

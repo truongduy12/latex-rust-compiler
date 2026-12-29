@@ -1,0 +1,30 @@
+\chapter{Cơ sở lý thuyết}
+\label{chap:theory}
+
+\section{Thuật toán ngắt dòng Knuth--Plass}
+\label{sec:knuth-plass}
+
+Thuật toán ngắt dòng tối ưu trong TeX mô hình hóa đoạn văn thành chuỗi các \textit{box}, \textit{glue} và \textit{penalty} \cite{knuth1984tex}.
+Chi phí thẩm mỹ (độ xấu --- \textit{demerits}) của một dòng được biểu diễn qua công thức~\eqref{eq:demerits}.
+
+\begin{equation}
+  D = (l + b)^2 + p^2
+  \label{eq:demerits}
+\end{equation}
+
+Trong đó $l$ là tham số giãn dòng (\textit{linepenalty}), $b$ là độ xấu của dòng (\textit{badness}), và $p$ là giá trị phạt tại điểm ngắt dòng.
+
+\section{Định danh nội dung bằng hàm băm mật mã}
+\label{sec:cas}
+
+Bằng cách ánh xạ mỗi khối đồ họa $B_i$ và phần preamble liên quan $P_{\text{tikz}}$ sang khóa định danh:
+\begin{equation}
+  k_i = H\bigl(P_{\text{tikz}} \,\|\, B_i \,\|\, D_i\bigr)
+  \label{eq:cache-key}
+\end{equation}
+chúng ta đảm bảo tính đúng đắn tất định khi tái sử dụng kết quả biên dịch đồ thị từ bộ nhớ đệm, như đã trình bày trong tài liệu của dự án \cite{nguyen2025incremental}.
+
+\subsection{Phân tích đồ thị phụ thuộc}
+\label{subsec:dag}
+
+Mỗi tệp nguồn \texttt{.tex} hoặc \texttt{.bib} tạo thành một nút trong đồ thị có hướng không chu trình (DAG). Khi có chu trình \texttt{\textbackslash input}, bộ phân tích phải phát hiện và báo lỗi rõ ràng thay vì lặp vô hạn.

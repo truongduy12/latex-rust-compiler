@@ -1,0 +1,56 @@
+\chapter{Thực nghiệm và đánh giá}
+\label{chap:exp}
+
+\section{Thiết lập thực nghiệm}
+\label{sec:setup}
+
+Chúng tôi đánh giá \texttt{lrc} trên tập luận văn tiếng Việt và tiếng Anh dài từ 50 đến 250 trang có nhiều biểu đồ PGFPlots và tài liệu tham khảo BibTeX \cite{patashnik1988bibtex,mittelbach2023latex}.
+
+\section{So sánh thời gian biên dịch}
+\label{sec:results}
+
+Bảng~\ref{tab:bench} và Hình~\ref{fig:bench-plot} trình bày thời gian cập nhật trung vị khi chỉnh sửa một đoạn văn trong Chương~\ref{chap:exp} so với biên dịch toàn bộ từ đầu.
+
+\begin{table}[htbp]
+  \centering
+  \caption{So sánh thời gian biên dịch (minh họa).}
+  \label{tab:bench}
+  \begin{tabular}{lrr}
+    \toprule
+    Chế độ biên dịch & Số lượt TeX & Thời gian (ms) \\
+    \midrule
+    Truyền thống (full 3-pass) & 3 & 18400 \\
+    \texttt{lrc} (TikZ cache + chapter slice) & 1 & 320 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      width=10cm,
+      height=5.5cm,
+      xlabel={Số trang luận văn},
+      ylabel={Thời gian (giây)},
+      legend pos=north west,
+      grid=major
+    ]
+      \addplot[color=black, mark=*] coordinates {
+        (50,6.2) (100,12.5) (150,19.1) (200,26.8) (250,34.4)
+      };
+      \addlegendentry{Biên dịch truyền thống}
+      \addplot[color=swissred, mark=square*] coordinates {
+        (50,0.28) (100,0.31) (150,0.34) (200,0.39) (250,0.42)
+      };
+      \addlegendentry{lrc incremental}
+    \end{axis}
+  \end{tikzpicture}
+  \caption{Tương quan thời gian biên dịch theo độ dài luận văn.}
+  \label{fig:bench-plot}
+\end{figure}
+
+\section{Kết luận}
+\label{sec:conclusion}
+
+Kiến trúc tách lõi kết hợp lưu đệm đồ họa theo nội dung và cô lập chương giúp giảm đáng kể độ trễ phản hồi trong quá trình viết luận văn dài, đồng thời giữ nguyên độ tương thích tuyệt đối với định dạng PDF học thuật.

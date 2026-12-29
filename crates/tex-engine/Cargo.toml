@@ -1,0 +1,19 @@
+[package]
+name = "tex-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Incremental LaTeX build orchestrator, PDF 1.4 writer/stitcher, and CompileBackend trait for lrc"
+
+[dependencies]
+tex-ast = { path = "../tex-ast" }
+tex-bib = { path = "../tex-bib" }
+tex-cache = { path = "../tex-cache" }
+tex-diagnostics = { path = "../tex-diagnostics" }
+tex-graph = { path = "../tex-graph" }
+tex-slicer = { path = "../tex-slicer" }
+tex-synctex = { path = "../tex-synctex" }
+
+[lints]
+workspace = true

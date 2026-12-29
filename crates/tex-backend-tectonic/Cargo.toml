@@ -1,0 +1,27 @@
+[package]
+name = "tex-backend-tectonic"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Embedded offline-first Tectonic (XeTeX + BibTeX + xdvipdfmx + SyncTeX) backend for lrc on macOS"
+
+[features]
+default = ["tectonic-backend"]
+tectonic-backend = ["dep:tectonic", "dep:tectonic_bundles", "dep:tectonic_io_base", "dep:tectonic_status_base"]
+pdf-stitch = ["dep:lopdf"]
+
+[dependencies]
+tex-engine = { path = "../tex-engine" }
+tectonic = { version = "0.15", optional = true }
+tectonic_bundles = { version = "0.3", optional = true, default-features = false }
+tectonic_io_base = { version = "0.4", optional = true }
+tectonic_status_base = { version = "0.2", optional = true }
+lopdf = { version = "0.36", optional = true }
+
+[lints.rust]
+unsafe_code = "warn"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"

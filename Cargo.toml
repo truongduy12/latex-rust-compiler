@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/tex-ast",
+    "crates/tex-bib",
+    "crates/tex-cache",
+    "crates/tex-graph",
+    "crates/tex-slicer",
+    "crates/tex-diagnostics",
+    "crates/tex-synctex",
+    "crates/tex-engine",
+    "crates/tex-server",
+]
+exclude = [
+    "crates/tex-backend-tectonic",
+    "crates/tex-tauri",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+version = "0.1.0"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
