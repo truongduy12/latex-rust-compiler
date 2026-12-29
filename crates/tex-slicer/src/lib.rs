@@ -210,5 +210,57 @@ Sau hình.
             assert!(inp.ends_with("\\end{document}\n"));
             assert!(!inp.contains("\\include{chapters/ch04}"));
         }
+
+        let no_doc = parse_latex("\\chapter{Missing begin}");
+        assert_eq!(
+            synthesize_chapter_document("\\chapter{Missing begin}", &no_doc, "ch", true, None),
+            Err(SliceError::MissingDocumentEnvironment)
+        );
+    }
+
+    #[test]
+    fn substitutes_multiple_tikz_blocks_and_tracks_preamble_hash() {
+        let src = "\
+\\documentclass{report}
+\\usepackage{tikz}
+\\begin{document}
+Đoạn mở đầu tiếng Việt.
+\\begin{tikzpicture}
+  \\draw (0,0) -- (1,0);
+\\end{tikzpicture}
+Đoạn giữa chứa dấu tiếng Việt: ă â đ ê ô ơ ư.
+\\begin{tikzpicture}
+  \\draw (0,0) -- (0,1);
+\\end{tikzpicture}
+Đoạn kết.
+\\end{document}
+";
+        let ast = parse_latex(src);
+        let jobs_a = extract_tikz_jobs(
+            &ast,
+            Path::new("ch.tex"),
+            &["\\definecolor{a}{HTML}{111111}".to_string()],
+        );
+        let jobs_b = extract_tikz_jobs(
+            &ast,
+            Path::new("ch.tex"),
+            &["\\definecolor{a}{HTML}{E1251B}".to_string()],
+        );
+        assert_eq!(jobs_a.len(), 2);
+        assert_ne!(jobs_a[0].hash, jobs_b[0].hash);
+        assert_ne!(jobs_a[0].hash, jobs_a[1].hash);
+
+        let replaced = substitute_cached_tikz(
+            src,
+            &[
+                (jobs_a[0].span, PathBuf::from(".lrc-cache\\tikz\\one.pdf")),
+                (jobs_a[1].span, PathBuf::from(".lrc-cache/tikz/two.pdf")),
+            ],
+        );
+        assert!(replaced.contains("\\includegraphics{.lrc-cache/tikz/one.pdf}"));
+        assert!(replaced.contains("\\includegraphics{.lrc-cache/tikz/two.pdf}"));
+        assert!(replaced.contains("Đoạn mở đầu tiếng Việt."));
+        assert!(replaced.contains("Đoạn giữa chứa dấu tiếng Việt: ă â đ ê ô ơ ư."));
+        assert!(replaced.contains("Đoạn kết."));
     }
 }

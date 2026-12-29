@@ -287,4 +287,49 @@ mod tests {
         assert_eq!(stitched[2].page_number, 3);
         assert_eq!(extract_page_count(&stitched_pdf), Some(3));
     }
+
+    #[test]
+    fn stitches_shrink_first_last_empty_fallback_and_escapes_vietnamese() {
+        let empty_pdf = build_pdf_document(&[]);
+        assert!(empty_pdf.starts_with(b"%PDF-1.4\n"));
+        assert_eq!(extract_page_count(&empty_pdf), Some(1));
+
+        let mk_page = |n: u32, label: &str| PdfPageSpec {
+            page_number: n,
+            header: label.to_string(),
+            lines: vec![PdfLine {
+                text: format!("{label} (a\\b)"),
+                size_pt: 11,
+                x_pt: 56,
+                y_pt: 740,
+                bold: false,
+            }],
+        };
+
+        let master = vec![mk_page(1, "C1"), mk_page(2, "C2"), mk_page(3, "C3")];
+
+        // Shrink middle range 0..2 -> 1 page
+        let (shrunk, shrunk_pdf) = stitch_chapter_pages(&master, 0..2, &[mk_page(1, "C12")]);
+        assert_eq!(shrunk.len(), 2);
+        assert_eq!(shrunk[0].header, "C12");
+        assert_eq!(shrunk[1].header, "C3");
+        assert_eq!(shrunk[1].page_number, 2);
+        assert_eq!(extract_page_count(&shrunk_pdf), Some(2));
+
+        // Replace last page with 2 pages
+        let (grown, grown_pdf) =
+            stitch_chapter_pages(&master, 2..3, &[mk_page(1, "C3a"), mk_page(2, "C3b")]);
+        assert_eq!(grown.len(), 4);
+        assert_eq!(grown[3].page_number, 4);
+        assert_eq!(extract_page_count(&grown_pdf), Some(4));
+        let pdf_text = String::from_utf8_lossy(&grown_pdf);
+        assert!(pdf_text.contains(r"\(a\\b\)"));
+
+        assert_eq!(
+            to_pdf_ascii(
+                "àáảãạăằắẳẵặâầấẩẫậ đ Đ èéẻẽẹêềếểễệ ìíỉĩị òóỏõọôồốổỗộơờớởỡợ ùúủũụưừứửữự ỳýỷỹỵ – “hi”"
+            ),
+            "aaaaaaaaaaaaaaaaa d D eeeeeeeeeee iiiii ooooooooooooooooo uuuuuuuuuuu yyyyy - \"hi\""
+        );
+    }
 }

@@ -399,4 +399,42 @@ mod tests {
             assert_eq!(val.get("s").and_then(Value::as_str), Some("Xin chào 🚀"));
         }
     }
+
+    #[test]
+    fn parses_numbers_escapes_rejects_malformed_and_checks_u32_bounds() {
+        let parsed = parse(r#"{"neg":-12,"sci":1e-5,"negSci":-3.5E+2,"esc":"\b\f\n\r\t\/\\\""}"#);
+        assert!(parsed.is_ok());
+        if let Ok(val) = parsed {
+            assert_eq!(val.get("neg").and_then(Value::as_f64), Some(-12.0));
+            assert_eq!(val.get("neg").and_then(Value::as_u32), None);
+            assert_eq!(val.get("sci").and_then(Value::as_f64), Some(1e-5));
+            assert_eq!(val.get("negSci").and_then(Value::as_f64), Some(-350.0));
+            assert_eq!(
+                val.get("esc").and_then(Value::as_str),
+                Some("\u{08}\u{0C}\n\r\t/\\\"")
+            );
+        }
+        assert_eq!(Value::Number(42.0).as_u32(), Some(42));
+        assert_eq!(Value::Number(f64::from(u32::MAX) + 1.0).as_u32(), None);
+        assert_eq!(Value::Number(f64::NAN).as_u32(), None);
+        assert_eq!(Value::Number(f64::INFINITY).to_json(), "null");
+
+        for bad in [
+            "",
+            "123 trailing",
+            "\"unterminated",
+            r#"{"a":"\x"}"#,
+            r#"{"a":"\ud83d"}"#,
+            r#"{"a":"\ud83d\u0041"}"#,
+            r#"{"a" 1}"#,
+            r#"{"a":1 "b":2}"#,
+            "[1 2]",
+            "tru",
+        ] {
+            assert!(
+                parse(bad).is_err(),
+                "expected error for malformed JSON: {bad}"
+            );
+        }
+    }
 }

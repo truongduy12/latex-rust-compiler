@@ -200,6 +200,35 @@ impl SyncTexIndex {
         }
     }
 
+    /// Replaces the contiguous page range `start_page..start_page + old_page_count`
+    /// with `slice` (remapped starting at `start_page`) and shifts all subsequent
+    /// pages by `new_page_count - old_page_count`.
+    pub fn replace_page_range(
+        &mut self,
+        start_page: u32,
+        old_page_count: u32,
+        slice: &Self,
+        new_page_count: u32,
+    ) {
+        let old_end = start_page.saturating_add(old_page_count);
+        let delta = i64::from(new_page_count) - i64::from(old_page_count);
+
+        self.records.retain_mut(|r| {
+            if r.rect.page >= start_page && r.rect.page < old_end {
+                false
+            } else {
+                if r.rect.page >= old_end {
+                    let shifted = (i64::from(r.rect.page) + delta).max(1);
+                    r.rect.page = u32::try_from(shifted).unwrap_or(u32::MAX);
+                }
+                true
+            }
+        });
+
+        let page_map = ChapterPageMap::contiguous(start_page, new_page_count);
+        self.merge_chapter_slice(slice, &page_map);
+    }
+
     /// Returns the number of indexed `SyncTeX` records.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -437,5 +466,80 @@ mod tests {
         master.merge_chapter_slice(&slice, &ChapterPageMap::contiguous(4, 1));
         let inv2 = master.inverse_search(4, 90.0, 265.0);
         assert_eq!(inv2.map(|l| l.line), Some(20));
+    }
+
+    #[test]
+    fn supports_unit_scaling_nearest_fallback_paths_and_page_map() {
+        let map = ChapterPageMap::contiguous(10, 3);
+        assert_eq!(map.to_master(1), 10);
+        assert_eq!(map.to_master(3), 12);
+        assert_eq!(map.to_local(11), Some(2));
+        assert_eq!(map.to_local(9), None);
+
+        let empty = SyncTexIndex::default();
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.forward_search(Path::new("a.tex"), 1), []);
+        assert_eq!(empty.inverse_search(1, 0.0, 0.0), None);
+
+        let raw = "\
+SyncTeX Version:1
+Input:1:./chapters\\ch02.tex
+Unit:2
+Magnification:500
+Content:
+{2
+h1,10:6578176,13156352:13156352,986726,0
+h1,18:6578176,19734528:13156352,986726,0
+}
+";
+        let idx = SyncTexIndex::parse(raw);
+        assert_eq!(idx.len(), 2);
+        // Unit=2 * Mag=500/1000 => net factor 1.0x sp->pt.
+        let near = idx.forward_search(Path::new("chapters/ch02.tex"), 16);
+        assert_eq!(near.len(), 1);
+        assert!((near[0].y_pt - 300.0).abs() < 0.01);
+        assert_eq!(
+            idx.inverse_search(2, 120.0, 202.0).map(|l| l.line),
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn merging_middle_chapter_preserves_surrounding_pages() {
+        let mk = |file: &str, line: u32, page: u32, y: f64| {
+            (
+                PathBuf::from(file),
+                line,
+                1,
+                PdfRect {
+                    page,
+                    x_pt: 56.0,
+                    y_pt: y,
+                    width_pt: 400.0,
+                    height_pt: 16.0,
+                },
+            )
+        };
+        let mut master = SyncTexIndex::from_records(vec![
+            mk("ch01.tex", 1, 1, 72.0),
+            mk("ch02.tex", 1, 2, 72.0),
+            mk("ch03.tex", 1, 3, 72.0),
+        ]);
+        let slice = SyncTexIndex::from_records(vec![mk("ch02.tex", 99, 1, 150.0)]);
+        master.merge_chapter_slice(&slice, &ChapterPageMap::contiguous(2, 1));
+
+        assert_eq!(
+            master.inverse_search(1, 60.0, 75.0).map(|l| l.file),
+            Some(PathBuf::from("ch01.tex"))
+        );
+        assert_eq!(
+            master.inverse_search(2, 60.0, 155.0).map(|l| l.line),
+            Some(99)
+        );
+        assert_eq!(
+            master.inverse_search(3, 60.0, 75.0).map(|l| l.file),
+            Some(PathBuf::from("ch03.tex"))
+        );
     }
 }

@@ -253,7 +253,7 @@ pub fn parse_bib(source: &str) -> BibDatabase {
         let entry_line = cursor.line;
         cursor.skip_ws();
         let entry_type = cursor.read_ident().to_lowercase();
-        if entry_type.is_empty() || entry_type == "comment" {
+        if entry_type.is_empty() {
             continue;
         }
         cursor.skip_ws();
@@ -265,7 +265,7 @@ pub fn parse_bib(source: &str) -> BibDatabase {
         let open = if close == '}' { '{' } else { '(' };
         let body = cursor.read_balanced(open, close);
 
-        if entry_type == "preamble" {
+        if matches!(entry_type.as_str(), "preamble" | "comment") {
             continue;
         }
         if entry_type == "string" {
@@ -410,5 +410,66 @@ mod tests {
             vec!["missing2026"]
         );
         assert_eq!(db.find_unused_keys(&["nguyen2025"]), vec!["knuth1984"]);
+    }
+
+    #[test]
+    fn handles_comments_preamble_parens_nested_braces_and_nocite_star() {
+        let bib = r#"
+@comment{ignore @book{fake2020, title={No}}}
+@preamble{"\newcommand{\noop}[1]{#1}"}
+@STRING{pub = "IEEE "}
+@STRING{suf = "Press"}
+
+@article(nested2024,
+  author = {Phạm Thị Lan},
+  title  = {On {LaTeX} and {Tiếng Việt}},
+  publisher = PUB # suf,
+  year   = {2024}
+)
+
+@book{broken_missing_comma
+  title = {Broken}
+}
+
+@book{nested2024,
+  title = {Duplicate Entry},
+  year  = {2025}
+}
+"#;
+        let mut db = parse_bib(bib);
+        assert_eq!(db.entries.len(), 1);
+        assert_eq!(db.warnings.len(), 2);
+        let entry = db.entries.get("nested2024");
+        assert!(entry.is_some());
+        if let Some(e) = entry {
+            assert_eq!(e.title(), "Duplicate Entry");
+            assert_eq!(e.year(), "2025");
+        }
+
+        let mut other = parse_bib("@misc{nested2024, title={Merged}, year={2026}}");
+        other.entries.insert(
+            "extra2026".to_string(),
+            BibEntry {
+                key: "extra2026".to_string(),
+                entry_type: "misc".to_string(),
+                fields: BTreeMap::from([
+                    ("title".to_string(), "Extra Paper".to_string()),
+                    ("year".to_string(), "2026".to_string()),
+                ]),
+                authors: vec!["Ada Lovelace".to_string()],
+                line: 1,
+            },
+        );
+        db.merge(other);
+        assert_eq!(db.entries.len(), 2);
+        assert!(db.warnings.iter().any(|w| {
+            w.message
+                .contains("Duplicate bibliography key `nested2024`")
+        }));
+        assert_eq!(db.search("").len(), 2);
+        assert_eq!(db.search("lovelace").len(), 1);
+        assert_eq!(db.search("2026").len(), 2);
+        assert_eq!(db.find_missing_citations(&["*"]), [] as [String; 0]);
+        assert_eq!(db.find_unused_keys(&["*"]), [] as [String; 0]);
     }
 }

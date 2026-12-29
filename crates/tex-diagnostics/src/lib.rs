@@ -320,4 +320,65 @@ Warning--didn't find a database entry for "missing2026"
         assert_eq!(diags[3].code.as_deref(), Some("missing-glyph"));
         assert_eq!(diags[4].code.as_deref(), Some("bibliography"));
     }
+
+    #[test]
+    fn handles_nested_stack_pop_and_actionable_hints() {
+        let log = r"
+(./main.tex (./ch01.tex
+! Missing $ inserted.
+l.10 x_1
+)
+! File ended while scanning use of \textbf.
+l.99 \end{document}
+Package biblatex Warning: Please (re)run Biber on the file on input line 14.
+LaTeX Warning: Reference `eq:missing' on page 3 undefined on input line 20.
+Underfull \hbox (badness 10000) in paragraph at lines 30--32
+ERROR - Cannot find 'refs.bib'
+)
+";
+        let diags = parse_tex_log(log, Path::new("main.tex"));
+        assert_eq!(diags.len(), 6);
+        assert_eq!(diags[0].file, PathBuf::from("ch01.tex"));
+        assert!(
+            diags[0]
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("$...$"))
+        );
+        assert_eq!(diags[1].file, PathBuf::from("main.tex"));
+        assert!(
+            diags[1]
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("matching `}`"))
+        );
+        assert_eq!(diags[2].severity, Severity::Warning);
+        assert_eq!(diags[2].line, Some(14));
+        assert!(
+            diags[3]
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("\\label"))
+        );
+        assert_eq!(diags[4].severity, Severity::Info);
+        assert_eq!(diags[5].severity, Severity::Error);
+        assert_eq!(diags[5].code.as_deref(), Some("bibliography"));
+
+        let syntax = from_syntax_issues(
+            Path::new("ch02.tex"),
+            &[SyntaxIssue {
+                message: "Unclosed brace".to_string(),
+                hint: "Add `}`".to_string(),
+                span: tex_ast::Span::new(0, 1, 7, 3),
+            }],
+        );
+        assert_eq!(syntax.len(), 1);
+        assert_eq!(syntax[0].line, Some(7));
+        assert_eq!(syntax[0].column, Some(3));
+
+        let missing = from_missing_citations(Path::new("main.tex"), &["ghost2026".to_string()]);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].code.as_deref(), Some("undefined-citation"));
+        assert_eq!(missing[0].severity, Severity::Warning);
+    }
 }

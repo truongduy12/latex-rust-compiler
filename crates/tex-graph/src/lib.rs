@@ -727,4 +727,113 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn discovers_non_main_root_subfiles_addbibresource_and_errors_on_empty_dir() {
+        let dir = std::env::temp_dir().join(format!("lrc_root_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+
+        assert!(matches!(
+            ProjectGraph::scan(&dir, &BTreeMap::new()),
+            Err(GraphError::RootNotFound(_))
+        ));
+
+        let _ = fs::write(
+            dir.join("thesis.tex"),
+            "\\documentclass{report}\n\\addbibresource{refs.bib}\n\\begin{document}\n\\subfile{part1}\n\\end{document}\n",
+        );
+        let _ = fs::write(dir.join("part1.tex"), "\\chapter{Phần 1}\n\\cite{k1}\n");
+        let _ = fs::write(
+            dir.join("refs.bib"),
+            "@article{k1, author={A}, title={T}, year={2026}}\n",
+        );
+
+        let graph = ProjectGraph::scan(&dir, &BTreeMap::new());
+        assert!(graph.is_ok());
+        if let Ok(graph) = graph {
+            assert_eq!(graph.root_file, PathBuf::from("thesis.tex"));
+            assert_eq!(graph.bib.entries.len(), 1);
+            assert_eq!(graph.missing_citations(), [] as [String; 0]);
+            assert_eq!(
+                normalize_rel(Path::new("a/./b/../c.tex")),
+                PathBuf::from("a/c.tex")
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plans_dirty_tikz_bib_multichapter_and_force_full() {
+        let root = fixture_root();
+        let base = ProjectGraph::scan(&root, &BTreeMap::new());
+        assert!(base.is_ok());
+        let Ok(base) = base else { return };
+
+        assert!(matches!(
+            base.plan_build(Some(&base.snapshot), true),
+            BuildPlan::Full { .. }
+        ));
+
+        // Modify TikZ inside ch03 -> ChapterFast with dirty_tikz_hashes
+        let ch3 = PathBuf::from("chapters/ch03_phuong_phap.tex");
+        let ch3_orig = fs::read_to_string(root.join(&ch3)).unwrap_or_default();
+        let mut ov = BTreeMap::new();
+        ov.insert(ch3, ch3_orig.replace("Incremental AST", "Fast AST v2"));
+        let g_tikz = ProjectGraph::scan(&root, &ov);
+        assert!(g_tikz.is_ok());
+        if let Ok(g_tikz) = g_tikz {
+            let plan = g_tikz.plan_build(Some(&base.snapshot), false);
+            assert!(matches!(
+                plan,
+                BuildPlan::ChapterFast { ref dirty_tikz_hashes, .. }
+                if !dirty_tikz_hashes.is_empty()
+            ));
+        }
+
+        // Modify two chapters -> Full
+        let ch1 = PathBuf::from("chapters/ch01_gioi_thieu.tex");
+        let ch2 = PathBuf::from("chapters/ch02_co_so_ly_thuyet.tex");
+        let mut multi = BTreeMap::new();
+        multi.insert(
+            ch1.clone(),
+            format!(
+                "{}\nEdit 1\n",
+                fs::read_to_string(root.join(&ch1)).unwrap_or_default()
+            ),
+        );
+        multi.insert(
+            ch2.clone(),
+            format!(
+                "{}\nEdit 2\n",
+                fs::read_to_string(root.join(&ch2)).unwrap_or_default()
+            ),
+        );
+        let g_multi = ProjectGraph::scan(&root, &multi);
+        assert!(g_multi.is_ok());
+        if let Ok(g_multi) = g_multi {
+            assert!(matches!(
+                g_multi.plan_build(Some(&base.snapshot), false),
+                BuildPlan::Full { ref reason, .. } if reason.contains("2 chapters")
+            ));
+        }
+
+        // Modify bibliography -> Full
+        let mut bib_ov = BTreeMap::new();
+        bib_ov.insert(
+            PathBuf::from("references.bib"),
+            format!(
+                "{}\n@misc{{new2026, title={{New}}}}\n",
+                fs::read_to_string(root.join("references.bib")).unwrap_or_default()
+            ),
+        );
+        let g_bib = ProjectGraph::scan(&root, &bib_ov);
+        assert!(g_bib.is_ok());
+        if let Ok(g_bib) = g_bib {
+            assert!(matches!(
+                g_bib.plan_build(Some(&base.snapshot), false),
+                BuildPlan::Full { ref reason, .. } if reason.contains("bibliography")
+            ));
+        }
+    }
 }

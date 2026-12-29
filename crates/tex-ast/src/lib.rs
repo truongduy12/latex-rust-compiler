@@ -815,6 +815,74 @@ Xem Hình~\ref{fig:arch} và \cite{knuth1984tex, nguyen2025incremental}.
         );
     }
 
+    #[test]
+    fn parses_starred_headings_short_titles_citations_refs_and_pgfpicture() {
+        let src = r"\documentclass{book}
+\begin{document}
+% \begin{document} \chapter{Fake} \begin{tikzpicture}\end{tikzpicture}
+\chapter*{Lời cảm ơn}
+\section[Ngắn]{Tiêu đề dài tiếng Việt}
+Tỷ lệ 95\% \parencite[see][p. 4]{a2024, b2025} và \cref{eq:one,eq:two}.
+\begin{figure}
+  \begin{itemize}
+    \item Một mục.
+  \end{itemize}
+\end{figure}
+\begin{pgfpicture}
+  \pgfpathmoveto{\pgfpointorigin}
+\end{pgfpicture}
+\end{document}
+";
+        let doc = parse_latex(src);
+        assert_eq!(doc.headings.len(), 2);
+        assert!(doc.headings[0].starred);
+        assert_eq!(doc.headings[0].title, "Lời cảm ơn");
+        assert!(!doc.headings[1].starred);
+        assert_eq!(doc.headings[1].title, "Tiêu đề dài tiếng Việt");
+        assert_eq!(doc.citations.len(), 1);
+        assert_eq!(doc.citations[0].command, "parencite");
+        assert_eq!(doc.citations[0].keys, vec!["a2024", "b2025"]);
+        assert_eq!(doc.refs.len(), 1);
+        assert_eq!(doc.refs[0].command, "cref");
+        assert_eq!(doc.refs[0].keys, vec!["eq:one", "eq:two"]);
+        assert_eq!(doc.tikz_blocks.len(), 1);
+        assert_eq!(doc.tikz_blocks[0].env_name, "pgfpicture");
+        assert!(!doc.tikz_blocks[0].has_remember_picture);
+        assert_eq!(doc.syntax_issues, []);
+    }
+
+    #[test]
+    fn tracks_unmatched_closers_nested_display_math_and_utf8_columns() {
+        let src = "Xin chào } \\end{orphan} \\] \\[ \\[\n";
+        let doc = parse_latex(src);
+        assert!(
+            doc.syntax_issues
+                .iter()
+                .any(|i| i.message.contains("Unmatched closing brace"))
+        );
+        assert!(
+            doc.syntax_issues
+                .iter()
+                .any(|i| i.message.contains("Unexpected `\\end{orphan}`"))
+        );
+        assert!(
+            doc.syntax_issues
+                .iter()
+                .any(|i| i.message.contains("Unmatched display math closing"))
+        );
+        assert!(
+            doc.syntax_issues
+                .iter()
+                .any(|i| i.message.contains("Nested or repeated `\\[`"))
+        );
+        // "Xin chào " is 9 Unicode scalar values, so `}` starts at column 10.
+        let brace_issue = doc
+            .syntax_issues
+            .iter()
+            .find(|i| i.message.contains("Unmatched closing brace"));
+        assert_eq!(brace_issue.map(|i| i.span.column), Some(10));
+    }
+
     trait HeadingExt {
         fn line_check(&self) -> u32;
     }

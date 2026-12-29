@@ -20,7 +20,7 @@ use tex_diagnostics::{
 };
 use tex_graph::{BuildPlan, ChapterUnit, ProjectGraph, ProjectSnapshot};
 use tex_slicer::{extract_tikz_jobs, substitute_cached_tikz, synthesize_chapter_document};
-use tex_synctex::{ChapterPageMap, PdfRect, SourceLocation, SyncTexIndex};
+use tex_synctex::{PdfRect, SourceLocation, SyncTexIndex};
 
 /// Capabilities advertised by a [`CompileBackend`].
 #[allow(clippy::struct_excessive_bools)]
@@ -834,10 +834,13 @@ impl BuildOrchestrator {
             }
 
             let start_page_1 = u32::try_from(start + 1).unwrap_or(1);
+            let old_pages_u32 = u32::try_from(old_len).unwrap_or(0);
             let new_pages_u32 = u32::try_from(new_len).unwrap_or(1);
-            self.synctex.merge_chapter_slice(
+            self.synctex.replace_page_range(
+                start_page_1,
+                old_pages_u32,
                 &synctex_slice,
-                &ChapterPageMap::contiguous(start_page_1, new_pages_u32),
+                new_pages_u32,
             );
 
             self.master_pages = stitched_specs;

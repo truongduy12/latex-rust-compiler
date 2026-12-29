@@ -435,6 +435,20 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // Padding boundary lengths: 55, 56, and 64 bytes produce distinct digests.
+        let h55 = sha256_hex(&[b'a'; 55]);
+        let h56 = sha256_hex(&[b'a'; 56]);
+        let h64 = sha256_hex(&[b'a'; 64]);
+        assert_ne!(h55, h56);
+        assert_ne!(h56, h64);
+        assert_ne!(
+            ContentHash::of_parts(&[b"ab", b"c"]),
+            ContentHash::of_parts(&[b"a", b"bc"])
+        );
     }
 
     #[test]
@@ -448,13 +462,29 @@ mod tests {
             assert!(cache.get_tikz_pdf(&key).is_none());
             assert!(cache.put_tikz_pdf(&key, b"%PDF-1.4\n%%EOF\n").is_ok());
             assert!(cache.get_tikz_pdf(&key).is_some());
-            assert!(cache.save_aux_snapshot("main.aux", b"aux").is_ok());
+
+            let chap_key = ContentHash::of_str("chapter-4");
+            assert!(cache.get_chapter_pdf(&chap_key).is_none());
+            assert!(cache.put_chapter_pdf(&chap_key, b"%PDF-chap").is_ok());
             assert_eq!(
-                cache.load_aux_snapshot("main.aux").as_deref(),
+                cache.get_chapter_pdf(&chap_key).as_deref(),
+                Some(b"%PDF-chap".as_slice())
+            );
+
+            let master = cache.save_master_pdf(b"%PDF-master");
+            assert!(master.is_ok());
+            if let Ok(path) = master {
+                assert!(path.is_file());
+            }
+
+            assert!(cache.save_aux_snapshot("../foo/bar.aux", b"aux").is_ok());
+            assert_eq!(
+                cache.load_aux_snapshot("../foo/bar.aux").as_deref(),
                 Some(b"aux".as_slice())
             );
             assert!(cache.clear().is_ok());
             assert!(cache.get_tikz_pdf(&key).is_none());
+            assert!(cache.get_chapter_pdf(&chap_key).is_none());
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -470,5 +500,11 @@ mod tests {
             saved_ms_estimate: 4200,
         };
         assert_eq!(stats.hit_rate_percent(), 80);
+        assert_eq!(CacheStats::default().hit_rate_percent(), 100);
+        let all_miss = CacheStats {
+            tikz_misses: 4,
+            ..CacheStats::default()
+        };
+        assert_eq!(all_miss.hit_rate_percent(), 0);
     }
 }
